@@ -1,5 +1,5 @@
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import {
   Activity, ArrowDownRight, ArrowRight, ArrowUpRight, Bell, Boxes, Check,
   ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Clock3, CreditCard,
@@ -9,6 +9,9 @@ import {
 } from 'lucide-react'
 import { isSupabaseConfigured, supabase } from '../lib/supabase'
 import { toDataURL } from 'qrcode'
+import jsPDF from 'jspdf'
+import html2canvas from 'html2canvas'
+import { BrowserMultiFormatReader } from '@zxing/browser'
 
 export const Route = createFileRoute('/')({ component: PointOfSale })
 
@@ -19,6 +22,7 @@ type SaleRecord = { id: string; invoice_no: string; customer_name: string | null
 type SaleItem = { id: string; sale_id: string; product_id: string | null; product_name: string; specification?: string | null; quantity: number; unit_price: number; line_total: number }
 type ReceiptLine = { id: string; name: string; specification?: string | null; quantity: number; price: number }
 type Receipt = { invoice: string; date: string; customer: string; customerPhone?: string; payment: string; items: ReceiptLine[]; total: number; serviceTicketId?: string | null; saleId?: string; printedAt?: string; printCount?: number }
+type WindowWithRapWhatsApp = Window & { rapComputerWhatsApp?: Window }
 
 const startingProducts: Product[] = [
   { id: '1', name: 'Logitech Pebble M350', category: 'Mouse', sku: 'MOU-001', price: 245000, stock: 14, icon: '🖱️', color: 'lavender' },
@@ -40,7 +44,26 @@ const navItems = [
   { label: 'Pelanggan', icon: Users },
   { label: 'Invoice', icon: ReceiptText },
 ]
-const categories = ['Semua', 'Aksesoris', 'Mouse', 'Keyboard', 'Audio', 'Storage']
+const categories = ['Semua', 'Aksesoris', 'Mouse', 'Keyboard', 'Audio', 'Storage', 'Komputer', 'Laptop', 'Printer', 'Scaner', 'Jaringan']
+const defaultSkuPrefixes: Record<string, string> = { aksesoris: 'ACC', mouse: 'MOU', keyboard: 'KEY', audio: 'AUD', storage: 'STR', komputer: 'KOM', laptop: 'LAP', printer: 'PRI', scaner: 'SCN', jaringan: 'JAR', lainnya: 'OTH' }
+
+function nextProductSku(category: string, products: Product[]) {
+  const categoryProducts = products.filter((product) => product.category.trim().toLocaleLowerCase('id-ID') === category.trim().toLocaleLowerCase('id-ID'))
+  const prefixCounts = new Map<string, number>()
+  for (const product of categoryProducts) {
+    const match = (product.sku || '').trim().match(/^([A-Z0-9]+)-\d+$/i)
+    if (match) prefixCounts.set(match[1].toUpperCase(), (prefixCounts.get(match[1].toUpperCase()) || 0) + 1)
+  }
+  const prefix = [...prefixCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0]
+    || defaultSkuPrefixes[category.trim().toLocaleLowerCase('id-ID')]
+    || category.trim().replace(/[^a-z0-9]/gi, '').slice(0, 3).toUpperCase()
+    || 'PRD'
+  const maxNumber = categoryProducts.reduce((maximum, product) => {
+    const match = (product.sku || '').trim().match(new RegExp(`^${prefix}-(\\d+)$`, 'i'))
+    return match ? Math.max(maximum, Number(match[1])) : maximum
+  }, 0)
+  return `${prefix}-${String(maxNumber + 1).padStart(3, '0')}`
+}
 const rupiah = (amount: number) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(amount)
 const normalizeCustomerName = (name: string) => name.trim().toLocaleLowerCase('id-ID')
 const toLocalDateInputValue = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
@@ -68,6 +91,7 @@ function InvoiceVerificationQr({ invoice, total, date }: { invoice: string; tota
 }
 
 function PointOfSale() {
+  const scannerVideoRef = useRef<HTMLVideoElement | null>(null)
   const [activeNav, setActiveNav] = useState('Kasir')
   const [category, setCategory] = useState('Semua')
   const [query, setQuery] = useState('')
@@ -79,6 +103,9 @@ function PointOfSale() {
   const [customerOption, setCustomerOption] = useState('general')
   const [payment, setPayment] = useState('Tunai')
   const [receipt, setReceipt] = useState<Receipt | null>(null)
+  const [scanMode, setScanMode] = useState<'invoice' | null>(null)
+  const [invoiceVerification, setInvoiceVerification] = useState<{ valid: boolean; invoice: string; customer?: string; date?: string; payment?: string; total?: number; details: string } | null>(null)
+  const [productForm, setProductForm] = useState({ id: '', name: '', specification: '', category: 'Aksesoris', sku: '', price: '', stock: '', image_url: '' })
   const [notice, setNotice] = useState('')
   const [mobileCart, setMobileCart] = useState(false)
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
@@ -101,7 +128,6 @@ function PointOfSale() {
   const [clearDataLoading, setClearDataLoading] = useState(false)
   const [customers, setCustomers] = useState<{ name: string; phone: string; source: string }[]>([])
   const [productOpen, setProductOpen] = useState(false)
-  const [productForm, setProductForm] = useState({ id: '', name: '', specification: '', category: 'Aksesoris', sku: '', price: '', stock: '', image_url: '' })
   const [productImageFile, setProductImageFile] = useState<File | null>(null)
   const [productImagePreview, setProductImagePreview] = useState('')
   const [storeName, setStoreName] = useState('RAP Komputer')
@@ -189,6 +215,44 @@ function PointOfSale() {
     if (isSupabaseConfigured && sessionReady && !signedIn) void navigate({ to: '/login' })
   }, [navigate, sessionReady, signedIn])
 
+  useEffect(() => {
+    if (!scanMode || !scannerVideoRef.current) return
+    if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+      setNotice('Kamera memerlukan localhost atau HTTPS. Jika membuka aplikasi dari HP melalui jaringan lokal, gunakan alamat HTTPS.')
+      setScanMode(null)
+      return
+    }
+    let stopped = false
+    let handled = false
+    let controls: { stop: () => void } | undefined
+    const reader = new BrowserMultiFormatReader()
+    const video = scannerVideoRef.current
+    void reader.decodeFromConstraints({ video: { facingMode: { ideal: 'environment' } }, audio: false }, video, (result, _error, activeControls) => {
+      controls = activeControls
+      if (!result || handled || stopped) return
+      handled = true
+      activeControls.stop()
+      handleCameraScan(result.getText())
+    }).then((startedControls) => {
+      controls = startedControls
+      if (stopped) startedControls.stop()
+    }).catch((error: unknown) => {
+      if (stopped || handled) return
+      const name = error instanceof DOMException ? error.name : ''
+      const message = name === 'NotAllowedError'
+        ? 'Izin kamera ditolak. Izinkan akses kamera pada pengaturan browser, lalu coba lagi.'
+        : name === 'NotFoundError'
+          ? 'Kamera tidak ditemukan pada perangkat ini.'
+          : `Kamera tidak dapat dibuka: ${error instanceof Error ? error.message : 'periksa izin kamera.'}`
+      setNotice(message)
+      setScanMode(null)
+    })
+    return () => {
+      stopped = true
+      controls?.stop()
+    }
+  }, [scanMode])
+
   async function loadWorkspaceData() {
     if (!supabase) return
     const [ticketResult, salesResult, saleItemResult, serviceCustomers, saleCustomers] = await Promise.all([
@@ -235,6 +299,37 @@ function PointOfSale() {
     if (existing) return lines.map((line) => line.id === product.id ? { ...line, quantity: Math.min(product.stock, line.quantity + 1) } : line)
     return [...lines, { ...product, quantity: 1 }]
   })
+  function handleCameraScan(rawValue: string) {
+    setNotice('')
+    setScanMode(null)
+    let payload: { merchant?: unknown; invoice?: unknown; total?: unknown; date?: unknown }
+    try {
+      payload = JSON.parse(rawValue)
+    } catch {
+      setInvoiceVerification({ valid: false, invoice: 'QR tidak valid', details: 'QR ini bukan kode verifikasi invoice RAP Computer.' })
+      return
+    }
+    const invoiceNo = typeof payload.invoice === 'string' ? payload.invoice : ''
+    const sale = sales.find((item) => item.invoice_no === invoiceNo)
+    if (payload.merchant !== 'RAP Computer' || !invoiceNo || !sale) {
+      setInvoiceVerification({ valid: false, invoice: invoiceNo || 'Tidak dikenal', details: 'Nomor invoice tidak ditemukan pada data transaksi RAP Computer.' })
+      return
+    }
+    const totalMatches = Number(payload.total) === Number(sale.total)
+    const qrDate = typeof payload.date === 'string' ? new Date(payload.date).getTime() : Number.NaN
+    const saleDate = new Date(sale.created_at).getTime()
+    const dateMatches = Number.isFinite(qrDate) && qrDate === saleDate
+    const valid = totalMatches && dateMatches
+    setInvoiceVerification({
+      valid,
+      invoice: invoiceNo,
+      customer: sale.customer_name || 'Pelanggan umum',
+      date: sale.created_at,
+      payment: sale.payment_method,
+      total: sale.total,
+      details: valid ? 'Nomor invoice, tanggal, dan total sesuai dengan data transaksi RAP Computer.' : 'Data QR berbeda dari invoice tersimpan. Periksa kembali nomor, tanggal, dan total transaksi.',
+    })
+  }
   const adjust = (id: string, change: number) => setCart((lines) => lines.map((line) => line.id === id ? { ...line, quantity: line.quantity + change } : line).filter((line) => line.quantity > 0))
 
   async function completeSale() {
@@ -328,7 +423,8 @@ function PointOfSale() {
         imageUrl = supabase.storage.from('product-images').getPublicUrl(imagePath).data.publicUrl
       } else imageUrl = productImagePreview
     }
-    const values = { name: productForm.name.trim(), specification: productForm.specification.trim(), category: productForm.category, sku: productForm.sku.trim() || null, price: Number(productForm.price) || 0, stock: Number(productForm.stock) || 0, image_url: imageUrl }
+    const productSku = productForm.id ? productForm.sku.trim() : nextProductSku(productForm.category, products)
+    const values = { name: productForm.name.trim(), specification: productForm.specification.trim(), category: productForm.category, sku: productSku || null, price: Number(productForm.price) || 0, stock: Number(productForm.stock) || 0, image_url: imageUrl }
     if (supabase) {
       const query = productForm.id
         ? supabase.from('products').update(values).eq('id', productForm.id).select('id,name,specification,category,sku,price,stock,image_url').single()
@@ -370,20 +466,70 @@ function PointOfSale() {
     setProducts((items) => items.map((item) => item.id === product.id ? { ...item, stock } : item))
   }
 
-  function printExistingInvoice(sale: SaleRecord) {
-    setReceipt({ invoice: sale.invoice_no, date: sale.created_at, customer: sale.customer_name || 'Pelanggan umum', customerPhone: sale.customer_phone || '', payment: sale.payment_method, items: (saleItems[sale.id] || []).map((item) => ({ id: item.id, name: item.product_name, specification: item.specification || (item.product_id ? products.find((product) => product.id === item.product_id)?.specification : '') || '', quantity: item.quantity, price: item.unit_price })), total: sale.total, serviceTicketId: sale.service_ticket_id, saleId: sale.id, printedAt: new Date().toISOString(), printCount: Number(window.localStorage.getItem(invoicePrintCountKey(sale.invoice_no)) || 0) })
+  function getExistingInvoiceReceipt(sale: SaleRecord): Receipt {
+    return { invoice: sale.invoice_no, date: sale.created_at, customer: sale.customer_name || 'Pelanggan umum', customerPhone: sale.customer_phone || '', payment: sale.payment_method, items: (saleItems[sale.id] || []).map((item) => ({ id: item.id, name: item.product_name, specification: item.specification || (item.product_id ? products.find((product) => product.id === item.product_id)?.specification : '') || '', quantity: item.quantity, price: item.unit_price })), total: sale.total, serviceTicketId: sale.service_ticket_id, saleId: sale.id, printedAt: new Date().toISOString(), printCount: Number(window.localStorage.getItem(invoicePrintCountKey(sale.invoice_no)) || 0) }
   }
 
-  function sendInvoiceWhatsApp(sale: SaleRecord) {
+  function printExistingInvoice(sale: SaleRecord) {
+    setReceipt(getExistingInvoiceReceipt(sale))
+  }
+
+  async function sendInvoiceWhatsApp(sale: SaleRecord) {
     const phone = (sale.customer_phone || '').replace(/\D/g, '')
     if (!phone) {
       setNotice(`Nomor WhatsApp untuk invoice ${sale.invoice_no} belum tersedia.`)
       return
     }
     const whatsappPhone = phone.startsWith('0') ? `62${phone.slice(1)}` : phone.startsWith('8') ? `62${phone}` : phone
-    const message = `Halo ${sale.customer_name || 'Pelanggan'}, berikut informasi invoice RAP Computer Anda.\nNo. Invoice: ${sale.invoice_no}\nTotal: ${rupiah(sale.total)}\nTerima kasih telah berbelanja.`
-    printExistingInvoice(sale)
-    window.open(`https://web.whatsapp.com/send?phone=${whatsappPhone}&text=${encodeURIComponent(message)}`, '_blank', 'noopener,noreferrer')
+    const message = `Halo ${sale.customer_name || 'Pelanggan'}, berikut invoice RAP Computer Anda.\nNo. Invoice: ${sale.invoice_no}\nTotal: ${rupiah(sale.total)}\nTerima kasih telah berbelanja.`
+    const whatsappUrl = `https://web.whatsapp.com/send?phone=${whatsappPhone}&text=${encodeURIComponent(message)}`
+    const appWindow = window as WindowWithRapWhatsApp
+    let whatsappWindow = window.open(whatsappUrl, 'rap-computer-whatsapp')
+    if (!whatsappWindow && appWindow.rapComputerWhatsApp) {
+      whatsappWindow = appWindow.rapComputerWhatsApp
+      try { whatsappWindow.location.href = whatsappUrl } catch { /* Navigation may be blocked after WhatsApp isolates its window. */ }
+    }
+    if (whatsappWindow) {
+      appWindow.rapComputerWhatsApp = whatsappWindow
+      try { whatsappWindow.focus() } catch { /* WhatsApp may isolate its window from the opener. */ }
+    }
+    const invoiceReceipt = getExistingInvoiceReceipt(sale)
+    setReceipt(invoiceReceipt)
+    try {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+      const sourcePage = document.querySelector<HTMLElement>('.invoice-screen-preview .invoice-a5')
+      if (!sourcePage) throw new Error('Tampilan invoice tidak tersedia.')
+      for (let attempt = 0; attempt < 20 && !sourcePage.querySelector('.invoice-verification-qr img'); attempt += 1) {
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+      }
+      const rows = Array.from(sourcePage.querySelectorAll<HTMLTableRowElement>('.invoice-document > tbody > tr'))
+      const pdf = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a5' })
+      const staging = document.createElement('div')
+      staging.style.cssText = 'position:fixed;left:-10000px;top:0;width:210mm;background:#fff;z-index:-1;'
+      document.body.appendChild(staging)
+      try {
+        const rowsPerPage = 5
+        for (let start = 0; start < Math.max(1, rows.length); start += rowsPerPage) {
+          const page = sourcePage.cloneNode(true) as HTMLElement
+          page.classList.add('invoice-pdf-render')
+          const body = page.querySelector<HTMLTableSectionElement>('.invoice-document > tbody')
+          if (body) body.replaceChildren(...rows.slice(start, start + rowsPerPage).map((row) => row.cloneNode(true)))
+          staging.replaceChildren(page)
+          await Promise.all(Array.from(page.querySelectorAll<HTMLImageElement>('img')).map((image) => image.decode().catch(() => undefined)))
+          const canvas = await html2canvas(page, { scale: 2, backgroundColor: '#ffffff', useCORS: true, width: 794, height: 559, windowWidth: 1200 })
+          if (start > 0) pdf.addPage('a5', 'landscape')
+          pdf.addImage(canvas.toDataURL('image/jpeg', 0.96), 'JPEG', 0, 0, 210, 148)
+        }
+      } finally {
+        staging.remove()
+      }
+      pdf.save(`invoice-${sale.invoice_no}.pdf`)
+      setReceipt(null)
+      setNotice(`PDF invoice ${sale.invoice_no} diunduh. Chat WhatsApp sudah diarahkan ke pelanggan; lampirkan PDF tersebut sebelum mengirim.`)
+    } catch (error) {
+      setReceipt(null)
+      setNotice(`PDF invoice gagal dibuat: ${error instanceof Error ? error.message : 'terjadi kesalahan.'}`)
+    }
   }
 
   function exportReportPdf() {
@@ -482,12 +628,12 @@ function PointOfSale() {
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
-  async function printReceipt() {
-    if (!receipt) return
+  async function printReceipt(receiptToPrint: Receipt | null = receipt) {
+    if (!receiptToPrint) return
     const printedAt = new Date().toISOString()
-    const printCount = Number(window.localStorage.getItem(invoicePrintCountKey(receipt.invoice)) || 0) + 1
-    window.localStorage.setItem(invoicePrintCountKey(receipt.invoice), String(printCount))
-    setReceipt({ ...receipt, printedAt, printCount })
+    const printCount = Number(window.localStorage.getItem(invoicePrintCountKey(receiptToPrint.invoice)) || 0) + 1
+    window.localStorage.setItem(invoicePrintCountKey(receiptToPrint.invoice), String(printCount))
+    setReceipt({ ...receiptToPrint, printedAt, printCount })
     await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
     const sourcePage = document.querySelector<HTMLElement>('.invoice-screen-preview .invoice-a5')
     const printPages = document.querySelector<HTMLElement>('.invoice-print-pages')
@@ -506,7 +652,7 @@ function PointOfSale() {
       }
     }
     const previousDocumentTitle = document.title
-    document.title = receipt.invoice
+    document.title = receiptToPrint.invoice
     try {
       window.print()
     } finally {
@@ -514,12 +660,12 @@ function PointOfSale() {
       printPages?.replaceChildren()
     }
     let printError = ''
-    const linkedTicket = receipt.serviceTicketId
-      ? tickets.find((ticket) => ticket.id === receipt.serviceTicketId)
-      : receipt.items.some((item) => item.name.startsWith('Service '))
-        ? tickets.find((ticket) => ticket.status === 'Selesai' && !ticket.invoice_printed_at && ticket.customer_name.toLowerCase() === receipt.customer.toLowerCase() && (!receipt.customerPhone || ticket.customer_phone === receipt.customerPhone))
+    const linkedTicket = receiptToPrint.serviceTicketId
+      ? tickets.find((ticket) => ticket.id === receiptToPrint.serviceTicketId)
+      : receiptToPrint.items.some((item) => item.name.startsWith('Service '))
+        ? tickets.find((ticket) => ticket.status === 'Selesai' && !ticket.invoice_printed_at && ticket.customer_name.toLowerCase() === receiptToPrint.customer.toLowerCase() && (!receiptToPrint.customerPhone || ticket.customer_phone === receiptToPrint.customerPhone))
         : undefined
-    const serviceTicketIdToPrint = receipt.serviceTicketId || linkedTicket?.id
+    const serviceTicketIdToPrint = receiptToPrint.serviceTicketId || linkedTicket?.id
     if (serviceTicketIdToPrint) {
       if (supabase) {
         const { error } = await supabase.from('service_tickets').update({ invoice_printed_at: printedAt }).eq('id', serviceTicketIdToPrint)
@@ -530,12 +676,12 @@ function PointOfSale() {
       }
       setSelectedServiceTicketId(null)
     }
-    if (supabase && receipt.saleId) {
-      const { error } = await supabase.from('sales').update({ receipt_printed_at: printedAt }).eq('id', receipt.saleId)
+    if (supabase && receiptToPrint.saleId) {
+      const { error } = await supabase.from('sales').update({ receipt_printed_at: printedAt }).eq('id', receiptToPrint.saleId)
       if (error) printError = [printError, `Invoice belum berhasil ditandai: ${error.message}`].filter(Boolean).join(' ')
-      else setSales((items) => items.map((sale) => sale.id === receipt.saleId ? { ...sale, receipt_printed_at: printedAt } : sale))
-    } else if (receipt.saleId) {
-      setSales((items) => items.map((sale) => sale.id === receipt.saleId ? { ...sale, receipt_printed_at: printedAt } : sale))
+      else setSales((items) => items.map((sale) => sale.id === receiptToPrint.saleId ? { ...sale, receipt_printed_at: printedAt } : sale))
+    } else if (receiptToPrint.saleId) {
+      setSales((items) => items.map((sale) => sale.id === receiptToPrint.saleId ? { ...sale, receipt_printed_at: printedAt } : sale))
     }
     if (printError) setNotice(`Nota tercetak. ${printError}`)
   }
@@ -691,8 +837,9 @@ function PointOfSale() {
     }[activeNav] || ['Workspace', 'Kelola operasional toko.']
     return <>
       <div className="manager-heading"><div><div className="eyebrow"><Sparkles size={14}/> RAP KOMPUTER</div><h1>{heading[0]}</h1><p>{heading[1]}</p></div>
+        {activeNav === 'Invoice' && <button className="checkout-button manager-primary" onClick={() => { setInvoiceVerification(null); setScanMode('invoice') }}><ScanLine size={15}/> Scan QR keaslian invoice</button>}
         {activeNav === 'Service' && <button className="checkout-button manager-primary" onClick={() => { setServiceForm({ customer: '', phone: '', device: '', issue: '', cost: '' }); setServiceOpen(true) }}><Plus size={15}/> Tiket service baru</button>}
-        {activeNav === 'Produk' && <button className="checkout-button manager-primary" onClick={() => { setProductForm({ id: '', name: '', specification: '', category: 'Aksesoris', sku: '', price: '', stock: '', image_url: '' }); setProductImageFile(null); setProductImagePreview(''); setProductOpen(true) }}><Plus size={15}/> Tambah produk</button>}
+        {activeNav === 'Produk' && <button className="checkout-button manager-primary" onClick={() => { setProductForm({ id: '', name: '', specification: '', category: 'Aksesoris', sku: nextProductSku('Aksesoris', products), price: '', stock: '', image_url: '' }); setProductImageFile(null); setProductImagePreview(''); setProductOpen(true) }}><Plus size={15}/> Tambah produk</button>}
       </div>
       {activeNav === 'Overview' && <><section className="stats-grid manager-stats"><StatCard title="Produk aktif" value={String(products.length)} icon={<Package size={19}/>} tone="violet" detail="Di katalog toko"/><StatCard title="Tiket menunggu" value={String(tickets.filter((ticket) => ticket.status === 'Menunggu').length)} icon={<Wrench size={19}/>} tone="orange" detail="Perlu ditangani"/><StatCard title="Transaksi tercatat" value={String(sales.length)} icon={<ShoppingBag size={19}/>} tone="blue" detail="Riwayat penjualan"/><StatCard title="Stok menipis" value={String(products.filter((product) => product.stock <= 5).length)} icon={<Boxes size={19}/>} tone="pink" detail="Stok 5 atau kurang"/></section><div className="manager-shortcuts">{[['Kasir','Mulai transaksi'],['Service','Kelola tiket service'],['Produk','Kelola katalog'],['Laporan','Lihat penjualan']].map(([label, text]) => <button key={label} className="manager-shortcut" onClick={() => goTo(label)}><strong>{text}</strong><ArrowRight size={16}/></button>)}</div></>}
       {activeNav === 'Service' && <section className="manager-panel"><div className="manager-toolbar"><strong>{tickets.length} tiket</strong><div className="manager-row-actions"><button className="outline-button" onClick={() => void loadWorkspaceData()}><Activity size={14}/> Muat ulang</button><button className="outline-button danger-button" disabled={!tickets.length} onClick={() => { setClearDataKind('service'); setClearDataStep('review'); setClearDataText('') }}><Trash2 size={14}/> Kosongkan data</button></div></div>{tickets.length ? <div className="manager-table-wrap"><table className="manager-table"><thead><tr><th>No. tiket</th><th>Pelanggan</th><th>Perangkat & keluhan</th><th>Biaya</th><th>Status</th><th>Tanggal</th></tr></thead><tbody>{tickets.map((ticket) => <tr key={ticket.id}><td><strong>{ticket.ticket_no}</strong></td><td>{ticket.customer_name}<small>{ticket.customer_phone || '—'}</small></td><td>{ticket.device}<small>{ticket.issue || 'Keluhan belum dicatat'}</small></td><td>{rupiah(ticket.estimated_cost)}</td><td><select aria-label={`Status ${ticket.ticket_no}`} value={ticket.status} onChange={(event) => void changeTicketStatus(ticket, event.target.value)}>{['Menunggu','Diperiksa','Dikerjakan','Selesai','Dibatalkan'].map((status) => <option key={status}>{status}</option>)}</select></td><td>{new Date(ticket.created_at).toLocaleDateString('id-ID')}</td></tr>)}</tbody></table></div> : <div className="manager-empty"><Wrench size={24}/><strong>Belum ada tiket service</strong><span>Buat tiket baru untuk mencatat perangkat yang masuk.</span></div>}</section>}
@@ -727,7 +874,7 @@ function PointOfSale() {
 
           <div className="pos-heading"><div><div className="eyebrow small-eyebrow">TRANSAKSI BARU</div><h2>Kasir penjualan</h2><p>Pilih produk untuk memulai transaksi.</p></div><div className="pos-shortcuts"><span><kbd>Ctrl</kbd> + <kbd>K</kbd> Cari produk</span><button className="outline-button filter-button" onClick={() => setServiceOpen(true)}><Wrench size={15}/> Tiket service</button><button className="outline-button filter-button" onClick={() => setCategory('Semua')}><SlidersHorizontal size={16} /> Filter</button></div></div>
 
-          <div className="pos-layout"><section className="catalog-panel"><div className="catalog-toolbar"><div className="search-box"><Search size={17}/><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Cari nama produk atau SKU..."/><kbd>/</kbd></div><button className="scan-button" onClick={() => setNotice('Pemindai barcode siap digunakan.')}><ScanLine size={16}/> Scan barcode</button></div><div className="category-row">{categories.map((item) => <button key={item} className={category === item ? 'selected' : ''} onClick={() => setCategory(item)}>{item}</button>)}<button className="category-next" onClick={() => setCategory('Storage')}><ChevronRight size={16}/></button></div><div className="catalog-meta"><span><strong>{filtered.length}</strong> produk tersedia</span><button onClick={() => setNotice('Urutan produk: paling sering terjual')}><SlidersHorizontal size={14}/> Terpopuler <ChevronDown size={14}/></button></div><div className="product-grid">{filtered.map((product) => <button className="product-card" key={product.id} onClick={() => addToCart(product)}><div className={`product-art ${product.color}`}>{product.image_url ? <img className="product-photo" src={product.image_url} alt={product.name}/> : <span>{product.icon}</span>}<small>{product.stock} stok</small><span className="add-product"><Plus size={16}/></span></div><div className="product-info"><small>{product.category} <span>·</span> {product.sku}</small><strong>{product.name}</strong><b>{rupiah(product.price)}</b></div></button>)}</div><div className="catalog-footer"><span>Menampilkan <strong>{filtered.length ? 1 : 0}–{filtered.length}</strong> dari <strong>{products.length}</strong> produk</span><div><button disabled><ChevronLeft size={15}/></button><button className="page-number">1</button><button><ChevronRight size={15}/></button></div></div></section>
+          <div className="pos-layout"><section className="catalog-panel"><div className="catalog-toolbar"><div className="search-box"><Search size={17}/><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Cari nama produk atau SKU..."/><kbd>/</kbd></div><button className="scan-button" onClick={() => { setInvoiceVerification(null); setScanMode('invoice') }}><ScanLine size={16}/> Scan QR invoice</button></div><div className="category-row">{categories.map((item) => <button key={item} className={category === item ? 'selected' : ''} onClick={() => setCategory(item)}>{item}</button>)}<button className="category-next" onClick={() => setCategory('Storage')}><ChevronRight size={16}/></button></div><div className="catalog-meta"><span><strong>{filtered.length}</strong> produk tersedia</span><button onClick={() => setNotice('Urutan produk: paling sering terjual')}><SlidersHorizontal size={14}/> Terpopuler <ChevronDown size={14}/></button></div><div className="product-grid">{filtered.map((product) => <button className="product-card" key={product.id} onClick={() => addToCart(product)}><div className={`product-art ${product.color}`}>{product.image_url ? <img className="product-photo" src={product.image_url} alt={product.name}/> : <span>{product.icon}</span>}<small>{product.stock} stok</small><span className="add-product"><Plus size={16}/></span></div><div className="product-info"><small>{product.category} <span>·</span> {product.sku}</small><strong>{product.name}</strong><b>{rupiah(product.price)}</b></div></button>)}</div><div className="catalog-footer"><span>Menampilkan <strong>{filtered.length ? 1 : 0}–{filtered.length}</strong> dari <strong>{products.length}</strong> produk</span><div><button disabled><ChevronLeft size={15}/></button><button className="page-number">1</button><button><ChevronRight size={15}/></button></div></div></section>
 
             <aside className={`cart-panel ${mobileCart ? 'mobile-visible' : ''}`}><div className="cart-head"><div><h3>Invoice <span>{totalQty}</span></h3><p>Rincian tagihan pelanggan</p></div><button className="clear-cart" onClick={() => { setCart([]); setSelectedServiceTicketId(null); setCustomerOption('general'); setCustomer('Pelanggan umum'); setCustomerPhone(''); setWalkInName('') }} disabled={!cart.length}><Trash2 size={15}/> Hapus</button><button className="close-cart" onClick={() => setMobileCart(false)}><X size={18}/></button></div><label className="field-label">PELANGGAN / TIKET SERVICE SELESAI</label><div className="customer-select"><span className="customer-icon"><UserRound size={16}/></span><select aria-label="Pilih pelanggan atau tiket service selesai" value={customerOption} onChange={(event) => { const value = event.target.value; if (value.startsWith('service:')) { const ticketId = value.slice(8); const ticket = availableServiceTickets.find((item) => item.id === ticketId); if (!ticket) return; setSelectedServiceTicketId(ticket.id); setCustomerOption(value); setCustomer(ticket.customer_name); setCustomerPhone(ticket.customer_phone || ''); setWalkInName(''); const serviceLine: CartLine = { id: `service:${ticket.id}`, name: `Service ${ticket.device}`, category: 'Service', sku: ticket.ticket_no, price: ticket.estimated_cost, stock: 999, icon: '🔧', color: 'blue', quantity: 1 }; setCart((items) => items.some((item) => item.id === serviceLine.id) ? items : [...items, serviceLine]) } else { setSelectedServiceTicketId(null); setCustomerOption(value); setWalkInName(''); if (value === 'general') { setCustomer('Pelanggan umum'); setCustomerPhone('') } else { const selected = customers.find((person) => `customer:${person.name}` === value); setCustomer(value.slice(9)); setCustomerPhone(selected?.phone || '') } } }}><option value="general">Pelanggan umum</option>{availableServiceTickets.length > 0 && <optgroup label="Tiket service selesai belum dicetak">{availableServiceTickets.map((ticket) => <option key={ticket.id} value={`service:${ticket.id}`}>{ticket.ticket_no} · {ticket.customer_name} · {ticket.device} · {rupiah(ticket.estimated_cost)}</option>)}</optgroup>}</select><ChevronDown size={16}/></div>{customerOption === 'general' && <div className="walk-in-fields"><label>Nama pembeli<input maxLength={120} value={walkInName} onChange={(event) => setWalkInName(event.target.value)} placeholder="Nama pelanggan (opsional)"/></label><label>Nomor HP<input type="tel" maxLength={30} value={customerPhone} onChange={(event) => setCustomerPhone(event.target.value)} placeholder="08xxxxxxxxxx"/></label></div>}<div className="cart-items">{cart.length ? cart.map((line) => <div className="cart-item" key={line.id}><div className={`mini-product ${line.color}`}>{line.icon}</div><div className="cart-item-info"><strong>{line.name}</strong><small>{rupiah(line.price)}</small><div className="quantity-control"><button onClick={() => adjust(line.id, -1)}><Minus size={12}/></button><span>{line.quantity}</span><button onClick={() => adjust(line.id, 1)}><Plus size={12}/></button></div></div><b className="line-total">{rupiah(line.price * line.quantity)}</b></div>) : <div className="empty-cart"><div><ShoppingCart size={22}/></div><strong>Invoice masih kosong</strong><span>Pilih produk atau tiket service selesai</span></div>}</div><button className="discount-button" onClick={() => setNotice('Diskon akan tersedia setelah memilih pelanggan.')}><Tag size={15}/> Tambahkan diskon <Plus size={15}/></button><div className="cart-summary"><div><span>Subtotal <small>({totalQty} item)</small></span><b>{rupiah(subtotal)}</b></div><div><span>Diskon</span><b>—</b></div><div className="total-row"><strong>Total pembayaran</strong><strong>{rupiah(subtotal)}</strong></div></div><label className="field-label payment-label">METODE PEMBAYARAN</label><div className="payment-options">{['Tunai', 'QRIS', 'Transfer'].map((method) => <button key={method} className={payment === method ? 'chosen' : ''} onClick={() => setPayment(method)}>{method === 'Tunai' ? <Wallet size={16}/> : <CreditCard size={16}/>} {method}</button>)}</div><button className="checkout-button" disabled={!cart.length} onClick={completeSale}><span><CreditCard size={17}/> Simpan & cetak invoice</span><span>{rupiah(subtotal)} <ArrowRight size={16}/></span></button><div className="secure-note"><Check size={13}/> Invoice tersimpan di menu Invoice</div></aside>
           </div>
@@ -737,12 +884,14 @@ function PointOfSale() {
       </section>
       <button className="mobile-cart-fab" onClick={() => setMobileCart(true)}><ShoppingCart size={18}/> Keranjang <span>{totalQty}</span></button>
       {serviceOpen && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setServiceOpen(false) }}><form className="service-modal" onSubmit={createServiceTicket}><div className="modal-heading"><div className="service-modal-icon"><Wrench size={19}/></div><div><h2>Daftarkan service</h2><p>Buat tiket perbaikan perangkat pelanggan.</p></div><button type="button" onClick={() => setServiceOpen(false)} aria-label="Tutup"><X size={18}/></button></div><div className="form-grid"><label>Nama pelanggan<input required value={serviceForm.customer} onChange={e => setServiceForm({...serviceForm, customer: e.target.value})} placeholder="Nama lengkap"/></label><label>Nomor WhatsApp<input value={serviceForm.phone} onChange={e => setServiceForm({...serviceForm, phone: e.target.value})} placeholder="08xxxxxxxxxx"/></label><label className="form-wide">Perangkat<input required value={serviceForm.device} onChange={e => setServiceForm({...serviceForm, device: e.target.value})} placeholder="Contoh: ASUS VivoBook 14"/></label><label className="form-wide">Keluhan<textarea value={serviceForm.issue} onChange={e => setServiceForm({...serviceForm, issue: e.target.value})} placeholder="Ceritakan kendala perangkat..." rows={3}/></label><label className="form-wide">Estimasi biaya<input type="number" min="0" value={serviceForm.cost} onChange={e => setServiceForm({...serviceForm, cost: e.target.value})} placeholder="0"/></label></div><div className="modal-actions"><button type="button" className="outline-button" onClick={() => setServiceOpen(false)}>Batal</button><button type="submit" className="checkout-button"><Wrench size={15}/> Buat tiket service</button></div></form></div>}
-      {productOpen && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setProductOpen(false) }}><form className="service-modal" onSubmit={saveProduct}><div className="modal-heading"><div className="service-modal-icon"><Package size={19}/></div><div><h2>{productForm.id ? 'Edit produk' : 'Tambah produk'}</h2><p>Isi informasi produk dan jumlah stok awal.</p></div><button type="button" onClick={() => setProductOpen(false)} aria-label="Tutup"><X size={18}/></button></div>{productImagePreview && <img className="product-image-preview" src={productImagePreview} alt="Pratinjau foto produk"/>}<div className="form-grid"><label className="form-wide">Foto produk<input type="file" accept="image/*" onChange={(event) => { const file = event.target.files?.[0]; if (file) { setProductImageFile(file); setProductImagePreview(URL.createObjectURL(file)) } }}/><small>Format gambar, maksimal 5 MB. Kosongkan untuk mempertahankan foto saat ini.</small></label><label className="form-wide">Nama produk<input required maxLength={150} value={productForm.name} onChange={(event) => setProductForm({...productForm, name: event.target.value})} placeholder="Nama produk"/></label><label className="form-wide">Spesifikasi<textarea maxLength={1000} rows={3} value={productForm.specification} onChange={(event) => setProductForm({...productForm, specification: event.target.value})} placeholder="Contoh: RAM 8 GB, SSD 512 GB, warna hitam"/></label><label>Kategori<select value={productForm.category} onChange={(event) => setProductForm({...productForm, category: event.target.value})}>{categories.filter((category) => category !== 'Semua').map((category) => <option key={category}>{category}</option>)}<option>Lainnya</option></select></label><label>SKU<input value={productForm.sku} onChange={(event) => setProductForm({...productForm, sku: event.target.value})} placeholder="Opsional"/></label><label>Harga (Rp)<input required type="number" min="0" value={productForm.price} onChange={(event) => setProductForm({...productForm, price: event.target.value})} placeholder="0"/></label><label>Stok<input required type="number" min="0" value={productForm.stock} onChange={(event) => setProductForm({...productForm, stock: event.target.value})} placeholder="0"/></label></div><div className="modal-actions"><button type="button" className="outline-button" onClick={() => setProductOpen(false)}>Batal</button><button type="submit" className="checkout-button">Simpan produk</button></div></form></div>}
+      {productOpen && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setProductOpen(false) }}><form className="service-modal" onSubmit={saveProduct}><div className="modal-heading"><div className="service-modal-icon"><Package size={19}/></div><div><h2>{productForm.id ? 'Edit produk' : 'Tambah produk'}</h2><p>Isi informasi produk dan jumlah stok awal.</p></div><button type="button" onClick={() => setProductOpen(false)} aria-label="Tutup"><X size={18}/></button></div>{productImagePreview && <img className="product-image-preview" src={productImagePreview} alt="Pratinjau foto produk"/>}<div className="form-grid"><label className="form-wide">Foto produk<input type="file" accept="image/*" onChange={(event) => { const file = event.target.files?.[0]; if (file) { setProductImageFile(file); setProductImagePreview(URL.createObjectURL(file)) } }}/><small>Format gambar, maksimal 5 MB. Kosongkan untuk mempertahankan foto saat ini.</small></label><label className="form-wide">Nama produk<input required maxLength={150} value={productForm.name} onChange={(event) => setProductForm({...productForm, name: event.target.value})} placeholder="Nama produk"/></label><label className="form-wide">Spesifikasi<textarea maxLength={1000} rows={3} value={productForm.specification} onChange={(event) => setProductForm({...productForm, specification: event.target.value})} placeholder="Contoh: RAM 8 GB, SSD 512 GB, warna hitam"/></label><label>Kategori<select value={productForm.category} onChange={(event) => { const category = event.target.value; setProductForm((value) => ({...value, category, sku: value.id ? value.sku : nextProductSku(category, products)})) }}>{categories.filter((category) => category !== 'Semua').map((category) => <option key={category}>{category}</option>)}<option>Lainnya</option></select></label><label>SKU<input value={productForm.sku} readOnly={!productForm.id} onChange={(event) => setProductForm({...productForm, sku: event.target.value})} placeholder="Dibuat otomatis"/></label><label>Harga (Rp)<input required type="number" min="0" value={productForm.price} onChange={(event) => setProductForm({...productForm, price: event.target.value})} placeholder="0"/></label><label>Stok<input required type="number" min="0" value={productForm.stock} onChange={(event) => setProductForm({...productForm, stock: event.target.value})} placeholder="0"/></label></div><div className="modal-actions"><button type="button" className="outline-button" onClick={() => setProductOpen(false)}>Batal</button><button type="submit" className="checkout-button">Simpan produk</button></div></form></div>}
       {profileOpen && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setProfileOpen(false) }}><form className="service-modal" onSubmit={saveProfile}><div className="modal-heading"><div className="service-modal-icon"><UserRound size={19}/></div><div><h2>Edit profil</h2><p>Perbarui informasi akun pengguna Anda.</p></div><button type="button" onClick={() => setProfileOpen(false)} aria-label="Tutup"><X size={18}/></button></div><div className="profile-form"><div className="profile-preview">{profile.avatarUrl ? <img src={profile.avatarUrl} alt="Foto profil"/> : <span>{profile.name.slice(0, 1).toUpperCase()}</span>}</div><label className="avatar-upload"><Camera size={15}/> Pilih foto<input type="file" name="avatar" accept="image/*"/></label></div><div className="form-grid"><label className="form-wide">Nama lengkap<input required maxLength={100} value={profile.name} onChange={(e) => setProfile({...profile, name: e.target.value})} placeholder="Nama Anda"/></label><label className="form-wide">Email<input required type="email" value={profile.email} onChange={(e) => setProfile({...profile, email: e.target.value})} placeholder="nama@email.com"/></label><label className="form-wide">Kata sandi baru <small>(kosongkan jika tidak diubah)</small><input type="password" minLength={6} autoComplete="new-password" value={profile.password} onChange={(e) => setProfile({...profile, password: e.target.value})} placeholder="Minimal 6 karakter"/></label></div><div className="modal-actions"><button type="button" className="outline-button" onClick={() => setProfileOpen(false)}>Batal</button><button type="submit" disabled={profileSaving} className="checkout-button">{profileSaving ? 'Menyimpan…' : 'Simpan perubahan'}</button></div></form></div>}
       {clearDataKind && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !clearDataLoading) { setClearDataKind(null); setClearDataText(''); setClearDataStep('review') } }}><section className="delete-invoice-dialog clear-data-dialog"><div className="delete-dialog-icon"><Trash2 size={21}/></div><h2>{clearDataStep === 'review' ? 'Kosongkan data?' : 'Konfirmasi pengosongan data'}</h2><p>{clearDataStep === 'review' ? ({ service: `Semua ${tickets.length} tiket service dan invoice service yang terhubung akan dihapus permanen.`, customers: `Nama dan nomor kontak pelanggan akan dihapus dari ${customers.length} entri pelanggan serta data transaksi dan service terkait. Invoice dan tiket tetap tersimpan sebagai Pelanggan umum.`, invoices: `Semua ${sales.length} data transaksi/invoice beserta seluruh rincian barangnya akan dihapus permanen. Tiket service tetap ada dan dapat ditagihkan kembali.` }[clearDataKind]) : 'Tindakan ini langsung mengubah data di database dan tidak dapat dibatalkan. Ketik KOSONGKAN untuk melanjutkan.'}</p><div className="delete-invoice-summary"><span>Bagian</span><strong>{{ service: 'Service', customers: 'Pelanggan', invoices: 'Invoice' }[clearDataKind]}</strong><span>Jumlah yang tampil</span><strong>{{ service: tickets.length, customers: customers.length, invoices: sales.length }[clearDataKind]}</strong><span>Database</span><strong>{supabase ? 'Supabase' : 'Mode lokal'}</strong></div>{clearDataStep === 'verify' && <label className="delete-confirm-field">Ketik KOSONGKAN<input autoFocus value={clearDataText} onChange={(event) => setClearDataText(event.target.value)} placeholder="KOSONGKAN"/></label>}<div className="modal-actions"><button className="outline-button" disabled={clearDataLoading} onClick={() => { if (clearDataStep === 'verify') { setClearDataStep('review'); setClearDataText('') } else setClearDataKind(null) }}>{clearDataStep === 'verify' ? 'Kembali' : 'Batal'}</button>{clearDataStep === 'review' ? <button className="checkout-button delete-continue" onClick={() => setClearDataStep('verify')}>Lanjutkan</button> : <button className="checkout-button delete-final" disabled={clearDataLoading || clearDataText.trim() !== 'KOSONGKAN'} onClick={() => void clearOperationalData()}>{clearDataLoading ? 'Mengosongkan…' : 'Kosongkan permanen'}</button>}</div></section></div>}
       {invoiceToDelete && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !deleteInvoiceLoading) { setInvoiceToDelete(null); setDeleteInvoiceText(''); setDeleteInvoiceStep('review') } }}><section className="delete-invoice-dialog"><div className="delete-dialog-icon"><Trash2 size={21}/></div><h2>{deleteInvoiceStep === 'review' ? 'Hapus invoice?' : 'Konfirmasi penghapusan'}</h2><p>{deleteInvoiceStep === 'review' ? 'Invoice dan seluruh rincian barangnya akan dihapus permanen.' : 'Untuk memastikan, ketik nomor invoice persis seperti yang tertera.'}</p><div className="delete-invoice-summary"><span>Nomor invoice</span><strong>{invoiceToDelete.invoice_no}</strong><span>Pelanggan</span><strong>{invoiceToDelete.customer_name || 'Pelanggan umum'}</strong><span>Total</span><strong>{rupiah(invoiceToDelete.total)}</strong></div>{deleteInvoiceStep === 'verify' && <label className="delete-confirm-field">Ketik nomor invoice<input autoFocus value={deleteInvoiceText} onChange={(event) => setDeleteInvoiceText(event.target.value)} placeholder={invoiceToDelete.invoice_no}/></label>}<div className="modal-actions"><button className="outline-button" disabled={deleteInvoiceLoading} onClick={() => { if (deleteInvoiceStep === 'verify') { setDeleteInvoiceStep('review'); setDeleteInvoiceText('') } else setInvoiceToDelete(null) }}>{deleteInvoiceStep === 'verify' ? 'Kembali' : 'Batal'}</button>{deleteInvoiceStep === 'review' ? <button className="checkout-button delete-continue" onClick={() => setDeleteInvoiceStep('verify')}>Lanjutkan</button> : <button className="checkout-button delete-final" disabled={deleteInvoiceLoading || deleteInvoiceText.trim() !== invoiceToDelete.invoice_no} onClick={() => void deleteInvoice()}>{deleteInvoiceLoading ? 'Menghapus…' : 'Hapus permanen'}</button>}</div></section></div>}
       {invoiceEdit && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setInvoiceEdit(null) }}><form className="service-modal invoice-edit-modal" onSubmit={saveInvoiceEdit}><div className="modal-heading"><div className="service-modal-icon"><ReceiptText size={19}/></div><div><h2>Edit invoice</h2><p>{invoiceEdit.sale.invoice_no}</p></div><button type="button" onClick={() => setInvoiceEdit(null)} aria-label="Tutup"><X size={18}/></button></div><div className="form-grid"><label className="form-wide">Nama pelanggan<input value={invoiceEdit.sale.customer_name || ''} onChange={(event) => setInvoiceEdit((value) => value ? { ...value, sale: { ...value.sale, customer_name: event.target.value } } : value)}/></label><label className="form-wide">Nomor HP pelanggan<input type="tel" value={invoiceEdit.sale.customer_phone || ''} onChange={(event) => setInvoiceEdit((value) => value ? { ...value, sale: { ...value.sale, customer_phone: event.target.value } } : value)}/></label><label className="form-wide">Metode pembayaran<select value={invoiceEdit.sale.payment_method} onChange={(event) => setInvoiceEdit((value) => value ? { ...value, sale: { ...value.sale, payment_method: event.target.value } } : value)}>{['Tunai','QRIS','Transfer'].map((method) => <option key={method}>{method}</option>)}</select></label></div>{invoiceEdit.items.length > 0 && <div className="invoice-edit-lines"><strong>Rincian barang/service</strong>{invoiceEdit.items.map((item) => <div key={item.id}><span>{item.product_name}</span><label>Qty<input type="number" min="1" value={item.quantity} onChange={(event) => setInvoiceEdit((value) => value ? { ...value, items: value.items.map((line) => line.id === item.id ? { ...line, quantity: Math.max(1, Number(event.target.value) || 1) } : line) } : value)}/></label><label>Harga<input type="number" min="0" value={item.unit_price} onChange={(event) => setInvoiceEdit((value) => value ? { ...value, items: value.items.map((line) => line.id === item.id ? { ...line, unit_price: Math.max(0, Number(event.target.value) || 0) } : line) } : value)}/></label></div>)}<div className="invoice-edit-total">Total baru <strong>{rupiah(invoiceEdit.items.reduce((sum, item) => sum + item.quantity * item.unit_price, 0))}</strong></div></div>}<div className="modal-actions"><button type="button" className="outline-button" onClick={() => setInvoiceEdit(null)}>Batal</button><button type="submit" className="checkout-button">Simpan perubahan</button></div></form></div>}
-      {receipt && <div className="modal-backdrop receipt-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setReceipt(null) }}><section className="receipt-modal"><div className="invoice-screen-preview"><article className="receipt-paper invoice-a5"><table className="invoice-table invoice-document"><colgroup><col className="invoice-col-no"/><col className="invoice-col-name"/><col className="invoice-col-spec"/><col className="invoice-col-qty"/><col className="invoice-col-price"/><col className="invoice-col-total"/></colgroup><thead><tr><th colSpan={6} className="invoice-page-head"><header className="invoice-head"><div className="invoice-brand"><img src="/assets/invoice-logo-cropped.png" alt="Logo RAP Komputer"/><div className="invoice-contact"><span className="invoice-address">Jl. Simpang Permata No. 24 RT. 13 RW. 03 Desa Dirgahayu Kecamatan Pulau Laut Utara Kalimantan Selatan</span><span className="invoice-social"><svg className="social-instagram" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1" className="social-icon-dot"/></svg>@rapkomputer</span><span className="invoice-social"><svg className="social-whatsapp" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.52 3.48A11.82 11.82 0 0 0 12.1 0C5.55 0 .22 5.33.22 11.88c0 2.1.55 4.15 1.6 5.96L.12 24l6.32-1.66a11.9 11.9 0 0 0 5.66 1.44h.01c6.55 0 11.88-5.33 11.88-11.88 0-3.17-1.23-6.15-3.47-8.42ZM12.1 21.75a9.9 9.9 0 0 1-5.04-1.38l-.36-.21-3.75.98 1-3.66-.24-.38a9.84 9.84 0 0 1-1.51-5.22c0-5.47 4.45-9.92 9.92-9.92a9.86 9.86 0 0 1 7.02 2.91 9.86 9.86 0 0 1 2.9 7.02c0 5.47-4.45 9.92-9.92 9.92Zm5.44-7.43c-.3-.15-1.77-.87-2.05-.97-.27-.1-.47-.15-.67.15-.2.3-.77.97-.95 1.17-.17.2-.35.22-.65.07-.3-.15-1.26-.46-2.4-1.47-.89-.8-1.49-1.79-1.66-2.09-.18-.3-.02-.46.13-.61.13-.13.3-.35.45-.52.15-.17.2-.3.3-.5.1-.2.05-.38-.02-.53-.08-.15-.67-1.62-.92-2.22-.24-.58-.49-.5-.67-.51h-.57c-.2 0-.52.08-.79.38-.27.3-1.04 1.02-1.04 2.49s1.07 2.89 1.22 3.09c.15.2 2.1 3.2 5.08 4.49.71.31 1.26.5 1.69.64.71.23 1.36.2 1.87.12.57-.08 1.77-.72 2.02-1.42.25-.7.25-1.3.17-1.42-.08-.13-.27-.2-.57-.35Z"/></svg>0821-7194-6048</span><span className="invoice-social"><i className="social-email">✉</i>rizaldianggaprayoga@gmail.com</span></div></div><div className="invoice-recipient"><h2>INVOICE</h2><p className="invoice-number">{receipt.invoice}</p><div><span>Tanggal</span><strong>{new Date(receipt.date).toLocaleDateString('id-ID', { day: '2-digit', month: 'long', year: 'numeric' })}</strong><span>Kepada</span><strong>{receipt.customer}</strong><span>Telepon</span><strong>{receipt.customerPhone || '—'}</strong></div></div></header></th></tr><tr><th>NO</th><th>NAMA BARANG</th><th>SPESIFIKASI</th><th>QTY</th><th>HARGA</th><th>TOTAL HARGA</th></tr></thead><tbody>{receipt.items.map((item, index) => <tr key={item.id}><td>{index + 1}</td><td>{item.name}</td><td>{item.specification || '—'}</td><td>{item.quantity}</td><td>{rupiah(item.price)}</td><td>{rupiah(item.quantity * item.price)}</td></tr>)}</tbody><tfoot><tr><td colSpan={6} className="invoice-page-footer"><div className="invoice-lower"><div className="invoice-payment-box"><strong>PEMBAYARAN</strong><span>Metode: {receipt.payment}</span><strong className="invoice-account-label">No. Rekening:</strong><span>BNI a.n Putri Rahman <b>0442792718</b></span><span>QRIS a.n RAP Computer <b>0442792718</b></span><span>No. Invoice: {receipt.invoice}</span><InvoiceVerificationQr invoice={receipt.invoice} total={receipt.total} date={receipt.date}/></div><div className="invoice-signatures"><div><strong>HORMAT KAMI</strong><span>Putri Rahmah</span></div><img className="invoice-paid-watermark" src="/assets/invoice-paid-stamp.jpg" alt="LUNAS"/><div><strong>PEMBELI</strong><span>{receipt.customer}</span></div></div><div className="invoice-total-area"><div className="invoice-total-box"><span>Total Order</span><strong>{rupiah(receipt.total)}</strong><span>Jumlah Bayar</span><strong>{rupiah(receipt.total)}</strong><span className="invoice-change">Kembalian</span><strong className="invoice-change">Rp 0</strong></div><div className="invoice-terms"><span>Dicetak pada {formatPrintedAt(receipt.printedAt || new Date().toISOString())} | {receipt.printCount ?? 0} x cetak</span><strong>Terimakasih sudah belanja di RAP COMPUTER</strong><span>Barang Yang Sudah Dibeli Tidak Dapat Di Batalkan</span><span>Barang tidak di ambil lebih dari 1 bulan</span><strong>BUKAN TANGGUNG JAWAB KAMI!!!</strong></div></div></div><footer className="invoice-footer">RAP KOMPUTER · Terima kasih telah berbelanja</footer></td></tr></tfoot></table></article></div><div className="invoice-print-pages"/><div className="modal-actions receipt-actions"><button className="outline-button" onClick={() => setReceipt(null)}>Tutup</button><button className="checkout-button" onClick={() => void printReceipt()}><span><CreditCard size={15}/> Cetak invoice A5</span></button></div></section></div>}
+      {scanMode && <div className="modal-backdrop scanner-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setScanMode(null) }}><section className="scanner-modal"><div className="modal-heading"><div className="service-modal-icon"><ScanLine size={19}/></div><div><h2>Verifikasi QR keaslian invoice</h2><p>Arahkan kamera ke QR verifikasi pada invoice.</p></div><button type="button" onClick={() => setScanMode(null)} aria-label="Tutup pemindai"><X size={18}/></button></div><div className="scanner-video-frame"><video ref={scannerVideoRef} autoPlay muted playsInline/><span className="scanner-frame-guide"/></div><p className="scanner-hint">Izinkan akses kamera pada browser. Di HP, kamera belakang akan dipilih jika tersedia.</p><div className="modal-actions"><button className="outline-button" onClick={() => setScanMode(null)}>Batal</button></div></section></div>}
+      {invoiceVerification && <div className="modal-backdrop scanner-backdrop"><section className={`scan-result-modal ${invoiceVerification.valid ? 'valid' : 'invalid'}`}><div className="modal-heading"><div className="service-modal-icon"><ScanLine size={19}/></div><div><h2>Hasil verifikasi invoice</h2><p>{invoiceVerification.valid ? 'Invoice ini terdaftar dan cocok dengan data RAP Computer.' : 'Invoice tidak dapat dinyatakan asli.'}</p></div><button type="button" onClick={() => setInvoiceVerification(null)} aria-label="Tutup hasil"><X size={18}/></button></div><div className="scan-result-status">{invoiceVerification.valid ? 'INVOICE ASLI DARI RAP COMPUTER' : 'INVOICE TIDAK VALID'}</div><dl><dt>No. invoice</dt><dd>{invoiceVerification.invoice}</dd>{invoiceVerification.customer && <><dt>Pelanggan</dt><dd>{invoiceVerification.customer}</dd></>}{invoiceVerification.date && <><dt>Tanggal</dt><dd>{new Date(invoiceVerification.date).toLocaleString('id-ID')}</dd></>}{invoiceVerification.payment && <><dt>Pembayaran</dt><dd>{invoiceVerification.payment}</dd></>}{invoiceVerification.total !== undefined && <><dt>Total tersimpan</dt><dd>{rupiah(invoiceVerification.total)}</dd></>}<dt>Keterangan</dt><dd>{invoiceVerification.details}</dd></dl><p className="scan-security-note">Pemeriksaan ini mencocokkan isi QR dengan data transaksi aplikasi. QR statis masih dapat disalin; ini bukan tanda tangan digital.</p><div className="modal-actions"><button className="checkout-button" onClick={() => setInvoiceVerification(null)}>Selesai</button></div></section></div>}
+      {receipt && <div className="modal-backdrop receipt-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setReceipt(null) }}><section className="receipt-modal"><div className="invoice-screen-preview"><article className="receipt-paper invoice-a5"><table className="invoice-table invoice-document"><colgroup><col className="invoice-col-no"/><col className="invoice-col-name"/><col className="invoice-col-spec"/><col className="invoice-col-qty"/><col className="invoice-col-price"/><col className="invoice-col-total"/></colgroup><thead><tr><th colSpan={6} className="invoice-page-head"><header className="invoice-head"><div className="invoice-brand"><img src="/assets/invoice-logo-cropped.png" alt="Logo RAP Komputer"/><div className="invoice-contact"><span className="invoice-address">Jl. Simpang Permata No. 24 RT. 13 RW. 03 Desa Dirgahayu Kecamatan Pulau Laut Utara Kalimantan Selatan</span><span className="invoice-social"><svg className="social-instagram" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1" className="social-icon-dot"/></svg>@rapkomputer</span><span className="invoice-social"><svg className="social-whatsapp" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.52 3.48A11.82 11.82 0 0 0 12.1 0C5.55 0 .22 5.33.22 11.88c0 2.1.55 4.15 1.6 5.96L.12 24l6.32-1.66a11.9 11.9 0 0 0 5.66 1.44h.01c6.55 0 11.88-5.33 11.88-11.88 0-3.17-1.23-6.15-3.47-8.42ZM12.1 21.75a9.9 9.9 0 0 1-5.04-1.38l-.36-.21-3.75.98 1-3.66-.24-.38a9.84 9.84 0 0 1-1.51-5.22c0-5.47 4.45-9.92 9.92-9.92a9.86 9.86 0 0 1 7.02 2.91 9.86 9.86 0 0 1 2.9 7.02c0 5.47-4.45 9.92-9.92 9.92Zm5.44-7.43c-.3-.15-1.77-.87-2.05-.97-.27-.1-.47-.15-.67.15-.2.3-.77.97-.95 1.17-.17.2-.35.22-.65.07-.3-.15-1.26-.46-2.4-1.47-.89-.8-1.49-1.79-1.66-2.09-.18-.3-.02-.46.13-.61.13-.13.3-.35.45-.52.15-.17.2-.3.3-.5.1-.2.05-.38-.02-.53-.08-.15-.67-1.62-.92-2.22-.24-.58-.49-.5-.67-.51h-.57c-.2 0-.52.08-.79.38-.27.3-1.04 1.02-1.04 2.49s1.07 2.89 1.22 3.09c.15.2 2.1 3.2 5.08 4.49.71.31 1.26.5 1.69.64.71.23 1.36.2 1.87.12.57-.08 1.77-.72 2.02-1.42.25-.7.25-1.3.17-1.42-.08-.13-.27-.2-.57-.35Z"/></svg>0821-7194-6048</span><span className="invoice-social"><i className="social-email">✉</i>rizaldianggaprayoga@gmail.com</span></div></div><div className="invoice-recipient"><h2>INVOICE</h2><p className="invoice-number">{receipt.invoice}</p><div><span>Tanggal</span><strong>{new Date(receipt.date).toLocaleDateString('id-ID', { day: '2-digit', month: 'long', year: 'numeric' })}</strong><span>Kepada</span><strong>{receipt.customer}</strong><span>Telepon</span><strong>{receipt.customerPhone || '—'}</strong></div></div></header></th></tr><tr><th>NO</th><th>NAMA BARANG</th><th>SPESIFIKASI</th><th>QTY</th><th>HARGA</th><th>TOTAL HARGA</th></tr></thead><tbody>{receipt.items.map((item, index) => <tr key={item.id}><td>{index + 1}</td><td>{item.name}</td><td>{item.specification || '—'}</td><td>{item.quantity}</td><td>{rupiah(item.price)}</td><td>{rupiah(item.quantity * item.price)}</td></tr>)}</tbody><tfoot><tr><td colSpan={6} className="invoice-page-footer"><div className="invoice-lower"><div className="invoice-payment-box"><strong>PEMBAYARAN</strong><span>Metode: {receipt.payment}</span><strong className="invoice-account-label">No. Rekening:</strong><span>BNI a.n Putri Rahmah <b>0442792718</b></span><span>QRIS a.n RAP Computer <b>0442792718</b></span><span>No. Invoice: {receipt.invoice}</span><InvoiceVerificationQr invoice={receipt.invoice} total={receipt.total} date={receipt.date}/></div><div className="invoice-signatures"><div><strong>HORMAT KAMI</strong><span>Putri Rahmah</span></div><img className="invoice-paid-watermark" src="/assets/invoice-paid-stamp.jpg" alt="LUNAS"/><div><strong>PEMBELI</strong><span>{receipt.customer}</span></div></div><div className="invoice-total-area"><div className="invoice-total-box"><span>Total Order</span><strong>{rupiah(receipt.total)}</strong><span>Jumlah Bayar</span><strong>{rupiah(receipt.total)}</strong><span className="invoice-change">Kembalian</span><strong className="invoice-change">Rp 0</strong></div><div className="invoice-terms"><span>Dicetak pada {formatPrintedAt(receipt.printedAt || new Date().toISOString())} | {receipt.printCount ?? 0} x cetak</span><strong>Terimakasih sudah belanja di RAP COMPUTER</strong><span>Barang Yang Sudah Dibeli Tidak Dapat Di Batalkan</span><span>Barang tidak di ambil lebih dari 1 bulan</span><strong>BUKAN TANGGUNG JAWAB KAMI!!!</strong></div></div></div><footer className="invoice-footer">RAP KOMPUTER · Terima kasih telah berbelanja</footer></td></tr></tfoot></table></article></div><div className="invoice-print-pages"/><div className="modal-actions receipt-actions"><button className="outline-button" onClick={() => setReceipt(null)}>Tutup</button><button className="checkout-button" onClick={() => void printReceipt()}><span><CreditCard size={15}/> Cetak invoice A5</span></button></div></section></div>}
       {notice && <div className="toast"><span><Check size={16}/></span>{notice}<button onClick={() => setNotice('')}><X size={16}/></button></div>}
     </main>
   )
