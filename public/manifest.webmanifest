@@ -1,0 +1,24 @@
+{
+  "name": "RAP Computer",
+  "short_name": "RAP Computer",
+  "description": "Aplikasi kasir dan service RAP Computer.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#0757ce",
+  "icons": [
+    {
+      "src": "/assets/rap-app-icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/assets/rap-app-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
