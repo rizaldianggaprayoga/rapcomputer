@@ -1,6 +1,8 @@
 -- Jalankan file ini di Supabase SQL Editor sebelum memakai tombol "Kosongkan data".
 -- Tiap fungsi berjalan dalam satu transaksi dan hanya bisa dipanggil pengguna terautentikasi.
 
+alter table public.service_tickets add column if not exists invoice_printed_at timestamptz;
+
 create or replace function public.clear_service_data()
 returns integer
 language plpgsql
@@ -17,7 +19,7 @@ begin
   delete from public.sales s
   where s.service_ticket_id in (select id from public.service_tickets);
 
-  delete from public.service_tickets;
+  delete from public.service_tickets where true;
   get diagnostics removed = row_count;
   return removed;
 end;
@@ -36,8 +38,8 @@ begin
     raise exception 'Akses ditolak: login diperlukan.' using errcode = '42501';
   end if;
 
-  update public.service_tickets set invoice_printed_at = null;
-  delete from public.sales;
+  update public.service_tickets set invoice_printed_at = null where true;
+  delete from public.sales where true;
   get diagnostics removed = row_count;
   return removed;
 end;
@@ -77,3 +79,5 @@ revoke all on function public.clear_customer_data() from public, anon;
 grant execute on function public.clear_service_data() to authenticated;
 grant execute on function public.clear_invoice_data() to authenticated;
 grant execute on function public.clear_customer_data() to authenticated;
+
+notify pgrst, 'reload schema';

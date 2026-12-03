@@ -31,11 +31,14 @@ alter table public.sale_returns add column if not exists actor_name text;
 alter table public.service_tickets add column if not exists tracking_token text unique default encode(gen_random_bytes(18), 'hex');
 alter table public.service_tickets add column if not exists reminder_sent_at timestamptz;
 alter table public.service_tickets add column if not exists updated_at timestamptz not null default now();
+alter table public.service_tickets add column if not exists invoice_printed_at timestamptz;
 alter table public.products add column if not exists specification text not null default '';
 alter table public.sales add column if not exists customer_phone text;
 alter table public.sales add column if not exists service_ticket_id uuid references public.service_tickets(id) on delete set null;
 alter table public.sales add column if not exists invoice_saved_at timestamptz;
 alter table public.sales add column if not exists receipt_printed_at timestamptz;
+alter table public.sales add column if not exists amount_paid numeric(12,2);
+alter table public.sales add column if not exists change_due numeric(12,2);
 alter table public.sale_items add column if not exists specification text not null default '';
 create unique index if not exists sales_service_ticket_id_unique on public.sales(service_ticket_id) where service_ticket_id is not null;
 
@@ -276,9 +279,10 @@ begin
   if jsonb_typeof(p_items) <> 'array' or jsonb_array_length(p_items) = 0 then raise exception 'Transaksi harus memiliki barang'; end if;
   v_invoice := nullif(p_sale->>'invoice_no', '');
   if v_invoice is null then raise exception 'Nomor invoice wajib diisi'; end if;
-  insert into public.sales(invoice_no, customer_name, customer_phone, subtotal, discount, total, payment_method, status, service_ticket_id, invoice_saved_at)
+  insert into public.sales(invoice_no, customer_name, customer_phone, subtotal, discount, total, amount_paid, change_due, payment_method, status, service_ticket_id, invoice_saved_at)
   values(v_invoice, p_sale->>'customer_name', nullif(p_sale->>'customer_phone',''), (p_sale->>'subtotal')::numeric,
-    (p_sale->>'discount')::numeric, (p_sale->>'total')::numeric, coalesce(nullif(p_sale->>'payment_method',''), 'Tunai'), 'paid',
+    (p_sale->>'discount')::numeric, (p_sale->>'total')::numeric, coalesce((p_sale->>'amount_paid')::numeric, (p_sale->>'total')::numeric),
+    coalesce((p_sale->>'change_due')::numeric, 0), coalesce(nullif(p_sale->>'payment_method',''), 'Tunai'), 'paid',
     nullif(p_sale->>'service_ticket_id','')::uuid, coalesce(nullif(p_sale->>'invoice_saved_at','')::timestamptz, now())) returning id into v_sale_id;
   for v_item in select value from jsonb_array_elements(p_items) loop
     v_quantity := (v_item->>'quantity')::integer;
@@ -454,3 +458,55 @@ do $$ begin
   alter publication supabase_realtime add table public.service_chat_messages;
 exception when duplicate_object then null; when undefined_object then null;
 end $$;
+
+-- RPC untuk tombol Kosongkan pada menu Service, Pelanggan, dan Invoice.
+create or replace function public.clear_service_data()
+returns integer language plpgsql security definer set search_path = public
+as $$
+declare v_removed integer;
+begin
+  if auth.uid() is null then raise exception 'Akses ditolak: login diperlukan.' using errcode = '42501'; end if;
+  delete from public.sales where service_ticket_id in (select id from public.service_tickets);
+  delete from public.service_tickets where true;
+  get diagnostics v_removed = row_count;
+  return v_removed;
+end;
+$$;
+
+create or replace function public.clear_invoice_data()
+returns integer language plpgsql security definer set search_path = public
+as $$
+declare v_removed integer;
+begin
+  if auth.uid() is null then raise exception 'Akses ditolak: login diperlukan.' using errcode = '42501'; end if;
+  update public.service_tickets set invoice_printed_at = null where true;
+  delete from public.sales where true;
+  get diagnostics v_removed = row_count;
+  return v_removed;
+end;
+$$;
+
+create or replace function public.clear_customer_data()
+returns integer language plpgsql security definer set search_path = public
+as $$
+declare v_sales integer; v_tickets integer;
+begin
+  if auth.uid() is null then raise exception 'Akses ditolak: login diperlukan.' using errcode = '42501'; end if;
+  update public.sales set customer_name = 'Pelanggan umum', customer_phone = null
+    where customer_name is distinct from 'Pelanggan umum' or customer_phone is not null;
+  get diagnostics v_sales = row_count;
+  update public.service_tickets set customer_name = 'Pelanggan umum', customer_phone = null
+    where customer_name is distinct from 'Pelanggan umum' or customer_phone is not null;
+  get diagnostics v_tickets = row_count;
+  return v_sales + v_tickets;
+end;
+$$;
+
+revoke all on function public.clear_service_data() from public, anon;
+revoke all on function public.clear_invoice_data() from public, anon;
+revoke all on function public.clear_customer_data() from public, anon;
+grant execute on function public.clear_service_data() to authenticated;
+grant execute on function public.clear_invoice_data() to authenticated;
+grant execute on function public.clear_customer_data() to authenticated;
+
+notify pgrst, 'reload schema';
