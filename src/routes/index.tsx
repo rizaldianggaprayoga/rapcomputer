@@ -422,22 +422,23 @@ function PointOfSale() {
     return () => { active = false }
   }, [newServiceTicket])
 
-  function openWhatsAppAppOrWeb(phone: string, message: string) {
-    const query = `${phone ? `phone=${encodeURIComponent(phone)}&` : ''}text=${encodeURIComponent(message)}`
-    const appUrl = `whatsapp://send?${query}`
-    const webUrl = `https://web.whatsapp.com/send?${query}`
-    let appTakenOver = false
-    const noteAppLaunch = () => { if (document.visibilityState === 'hidden' || !document.hasFocus()) appTakenOver = true }
-    document.addEventListener('visibilitychange', noteAppLaunch)
-    window.addEventListener('blur', noteAppLaunch, { once: true })
-    window.location.href = appUrl
-    window.setTimeout(() => {
-      document.removeEventListener('visibilitychange', noteAppLaunch)
-      window.removeEventListener('blur', noteAppLaunch)
-      if (appTakenOver || document.visibilityState === 'hidden' || !document.hasFocus()) return
-      // Replace the current tab so a failed app handoff does not leave a dead tracking tab behind.
-      window.location.replace(webUrl)
-    }, 2200)
+  function openWhatsAppWeb(whatsappUrl: string, preparedWindow?: Window | null) {
+    const appWindow = window as WindowWithRapWhatsApp
+    let whatsappWindow = preparedWindow || window.open(whatsappUrl, 'rap-computer-whatsapp')
+    if (preparedWindow) {
+      try { preparedWindow.location.href = whatsappUrl } catch { /* Reuse the window when browser isolation blocks direct navigation. */ }
+    }
+    if (!whatsappWindow && appWindow.rapComputerWhatsApp) {
+      whatsappWindow = appWindow.rapComputerWhatsApp
+      try { whatsappWindow.location.href = whatsappUrl } catch { /* The browser can isolate WhatsApp from the opener. */ }
+    }
+    if (whatsappWindow) {
+      appWindow.rapComputerWhatsApp = whatsappWindow
+      try { whatsappWindow.focus() } catch { /* WhatsApp may isolate its window from the opener. */ }
+      return true
+    }
+    setNotice('WhatsApp Web tidak dapat dibuka. Izinkan pop-up untuk RAP Komputer lalu coba lagi.')
+    return false
   }
 
   async function shareServiceTicketImage() {
@@ -450,8 +451,8 @@ function PointOfSale() {
     download.click()
     const digits = (newServiceTicket.customer_phone || '').replace(/\D/g, '')
     const phone = digits.startsWith('0') ? `62${digits.slice(1)}` : digits.startsWith('8') ? `62${digits}` : digits
-    openWhatsAppAppOrWeb(phone, message)
-    setNotice(`Mencoba membuka WhatsApp${phone ? ` ke ${newServiceTicket.customer_phone}` : ''}. Jika aplikasinya tidak tersedia, halaman ini beralih ke WhatsApp Web. JPG ${newServiceTicket.ticket_no} diunduh untuk dilampirkan di chat.`)
+    const whatsappUrl = `https://web.whatsapp.com/send?${phone ? `phone=${encodeURIComponent(phone)}&` : ''}text=${encodeURIComponent(message)}`
+    if (openWhatsAppWeb(whatsappUrl)) setNotice(`WhatsApp Web dibuka${phone ? ` ke ${newServiceTicket.customer_phone}` : ''} dengan teks tiket. JPG ${newServiceTicket.ticket_no} diunduh untuk dilampirkan di chat.`)
   }
 
   async function loadWorkspaceData() {
@@ -787,19 +788,7 @@ function PointOfSale() {
     const whatsappPhone = phone.startsWith('0') ? `62${phone.slice(1)}` : phone.startsWith('8') ? `62${phone}` : phone
     const message = `Halo ${sale.customer_name || 'Pelanggan'}, berikut invoice RAP Computer Anda.\nNo. Invoice: ${sale.invoice_no}\nTotal: ${rupiah(sale.total)}\nTerima kasih telah berbelanja.`
     const whatsappUrl = `https://web.whatsapp.com/send?phone=${whatsappPhone}&text=${encodeURIComponent(message)}`
-    const appWindow = window as WindowWithRapWhatsApp
-    let whatsappWindow = preparedWindow || window.open(whatsappUrl, 'rap-computer-whatsapp')
-    if (preparedWindow) {
-      try { preparedWindow.location.href = whatsappUrl } catch { /* The browser can isolate the prepared window. */ }
-    }
-    if (!whatsappWindow && appWindow.rapComputerWhatsApp) {
-      whatsappWindow = appWindow.rapComputerWhatsApp
-      try { whatsappWindow.location.href = whatsappUrl } catch { /* Navigation may be blocked after WhatsApp isolates its window. */ }
-    }
-    if (whatsappWindow) {
-      appWindow.rapComputerWhatsApp = whatsappWindow
-      try { whatsappWindow.focus() } catch { /* WhatsApp may isolate its window from the opener. */ }
-    }
+    openWhatsAppWeb(whatsappUrl, preparedWindow)
     const invoiceReceipt = receiptOverride || getExistingInvoiceReceipt(sale)
     setReceipt(invoiceReceipt)
     try {
@@ -845,7 +834,8 @@ function PointOfSale() {
     const trackingUrl = ticket.tracking_token ? `${window.location.origin}/tracking/${ticket.tracking_token}` : ''
     const message = `Halo ${ticket.customer_name}, status service ${ticket.ticket_no} (${ticket.device}) saat ini: ${ticket.status}.${trackingUrl ? ` Pantau progres: ${trackingUrl}` : ''}`
     const whatsappPhone = phone.startsWith('0') ? `62${phone.slice(1)}` : phone.startsWith('8') ? `62${phone}` : phone
-    openWhatsAppAppOrWeb(whatsappPhone, message)
+    const whatsappUrl = `https://web.whatsapp.com/send?phone=${encodeURIComponent(whatsappPhone)}&text=${encodeURIComponent(message)}`
+    openWhatsAppWeb(whatsappUrl)
   }
 
   function exportReportPdf() {
