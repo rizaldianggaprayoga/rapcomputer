@@ -4,24 +4,28 @@ import {
   Activity, ArrowDownRight, ArrowRight, ArrowUpRight, Bell, Boxes, Check,
   ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Clock3, CreditCard,
   LayoutDashboard, Menu, Minus, MonitorCog, MoreHorizontal, Package, Camera,
-  FileSpreadsheet, FileText, Plus, ReceiptText, Search, Settings2, ShoppingBag, ShoppingCart, SlidersHorizontal,
-  MessageCircle, ScanLine, Sparkles, Tag, Trash2, TrendingUp, UserRound, Users, Wallet, Wrench, X,
+  FileSpreadsheet, FileText, Plus, ReceiptText, RotateCcw, Search, Settings2, ShoppingBag, ShoppingCart, SlidersHorizontal,
+  LockKeyhole, LogOut, MessageCircle, ScanLine, Sparkles, Tag, Trash2, TrendingUp, UserRound, Users, Wallet, Wrench, X,
 } from 'lucide-react'
 import { isSupabaseConfigured, supabase } from '../lib/supabase'
 import { toDataURL } from 'qrcode'
 import jsPDF from 'jspdf'
 import html2canvas from 'html2canvas'
 import { BrowserMultiFormatReader } from '@zxing/browser'
+import '../account-menu.css'
 
 export const Route = createFileRoute('/')({ component: PointOfSale })
 
 type Product = { id: string; name: string; specification?: string | null; category: string; sku: string; price: number; stock: number; image_url?: string | null; icon: string; color: string }
 type CartLine = Product & { quantity: number }
-type ServiceTicket = { id: string; ticket_no: string; customer_name: string; customer_phone: string | null; device: string; issue: string | null; status: string; estimated_cost: number; created_at: string; invoice_printed_at?: string | null }
-type SaleRecord = { id: string; invoice_no: string; customer_name: string | null; customer_phone?: string | null; total: number; payment_method: string; status: string; created_at: string; service_ticket_id?: string | null; receipt_printed_at?: string | null; invoice_saved_at?: string | null }
+type ServiceTicket = { id: string; ticket_no: string; customer_name: string; customer_phone: string | null; device: string; issue: string | null; status: string; estimated_cost: number; created_at: string; tracking_token?: string | null; invoice_printed_at?: string | null }
+type SaleRecord = { id: string; invoice_no: string; customer_name: string | null; customer_phone?: string | null; total: number; discount?: number; payment_method: string; status: string; created_at: string; service_ticket_id?: string | null; receipt_printed_at?: string | null; invoice_saved_at?: string | null }
 type SaleItem = { id: string; sale_id: string; product_id: string | null; product_name: string; specification?: string | null; quantity: number; unit_price: number; line_total: number }
+type StockMovement = { id: string; product_name: string; quantity_change: number; reason: string; reference: string | null; actor_name?: string | null; created_at: string }
+type ReturnRecord = { sale_item_id: string; quantity: number }
+type SaleReturn = { saleId: string; item: SaleItem; quantity: number; reason: string }
 type ReceiptLine = { id: string; name: string; specification?: string | null; quantity: number; price: number }
-type Receipt = { invoice: string; date: string; customer: string; customerPhone?: string; payment: string; items: ReceiptLine[]; total: number; serviceTicketId?: string | null; saleId?: string; printedAt?: string; printCount?: number }
+type Receipt = { invoice: string; date: string; customer: string; customerPhone?: string; payment: string; items: ReceiptLine[]; total: number; discount?: number; serviceTicketId?: string | null; saleId?: string; status?: string; printedAt?: string; printCount?: number }
 type WindowWithRapWhatsApp = Window & { rapComputerWhatsApp?: Window }
 
 const startingProducts: Product[] = [
@@ -39,6 +43,7 @@ const navItems = [
   { label: 'Overview', icon: LayoutDashboard },
   { label: 'Kasir', icon: ShoppingCart },
   { label: 'Service', icon: Wrench, badge: '4' },
+  { label: 'Chat', icon: MessageCircle },
   { label: 'Produk', icon: Package },
   { label: 'Inventori', icon: Boxes },
   { label: 'Pelanggan', icon: Users },
@@ -65,6 +70,7 @@ function nextProductSku(category: string, products: Product[]) {
   return `${prefix}-${String(maxNumber + 1).padStart(3, '0')}`
 }
 const rupiah = (amount: number) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(amount)
+const isReturnedStatus = (status?: string) => ['returned', 'partially_returned'].includes((status || '').toLowerCase())
 const normalizeCustomerName = (name: string) => name.trim().toLocaleLowerCase('id-ID')
 const toLocalDateInputValue = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 const invoicePrintCountKey = (invoice: string) => `rap-invoice-print-count:${invoice}`
@@ -102,6 +108,7 @@ function PointOfSale() {
   const [customerPhone, setCustomerPhone] = useState('')
   const [customerOption, setCustomerOption] = useState('general')
   const [payment, setPayment] = useState('Tunai')
+  const [discount, setDiscount] = useState(0)
   const [receipt, setReceipt] = useState<Receipt | null>(null)
   const [scanMode, setScanMode] = useState<'invoice' | null>(null)
   const [invoiceVerification, setInvoiceVerification] = useState<{ valid: boolean; invoice: string; customer?: string; date?: string; payment?: string; total?: number; details: string } | null>(null)
@@ -110,8 +117,21 @@ function PointOfSale() {
   const [mobileCart, setMobileCart] = useState(false)
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [serviceOpen, setServiceOpen] = useState(false)
+  const [newServiceTicket, setNewServiceTicket] = useState<ServiceTicket | null>(null)
+  const [newServiceQr, setNewServiceQr] = useState('')
+  const [newServiceShareImage, setNewServiceShareImage] = useState('')
   const [tickets, setTickets] = useState<ServiceTicket[]>([])
+  const [serviceChats, setServiceChats] = useState<{ id: string; thread_id: string; ticket_id: string; sender: 'customer' | 'admin'; message: string; created_at: string; read_at: string | null }[]>([])
+  const [selectedChatTicket, setSelectedChatTicket] = useState('')
+  const [adminChatText, setAdminChatText] = useState('')
   const [sales, setSales] = useState<SaleRecord[]>([])
+  const [stockMovements, setStockMovements] = useState<StockMovement[]>([])
+  const [returnedQuantities, setReturnedQuantities] = useState<Record<string, number>>({})
+  const [returnDraft, setReturnDraft] = useState<SaleReturn | null>(null)
+  const [returnQuantity, setReturnQuantity] = useState(1)
+  const [returnReason, setReturnReason] = useState('')
+  const [lowStockThreshold, setLowStockThreshold] = useState(5)
+  const lowStockSnapshot = useRef<Record<string, number> | null>(null)
   const [reportStartDate, setReportStartDate] = useState(() => toLocalDateInputValue(new Date()))
   const [reportEndDate, setReportEndDate] = useState(() => toLocalDateInputValue(new Date()))
   const [reportExportOpen, setReportExportOpen] = useState(false)
@@ -128,25 +148,92 @@ function PointOfSale() {
   const [clearDataLoading, setClearDataLoading] = useState(false)
   const [customers, setCustomers] = useState<{ name: string; phone: string; source: string }[]>([])
   const [productOpen, setProductOpen] = useState(false)
+  const [productDetails, setProductDetails] = useState<Product | null>(null)
+  const [productPage, setProductPage] = useState(1)
   const [productImageFile, setProductImageFile] = useState<File | null>(null)
   const [productImagePreview, setProductImagePreview] = useState('')
   const [storeName, setStoreName] = useState('RAP Komputer')
   const [storeBranch, setStoreBranch] = useState('Cabang Makassar')
+  const [whatsappNumber, setWhatsappNumber] = useState('082171946048')
   const [profileOpen, setProfileOpen] = useState(false)
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false)
+  const [passwordOpen, setPasswordOpen] = useState(false)
+  const [newPassword, setNewPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const accountMenuRef = useRef<HTMLDivElement | null>(null)
   const [profileSaving, setProfileSaving] = useState(false)
   const [profile, setProfile] = useState({ name: 'Aditya Rahman', email: '', password: '', avatarUrl: '' })
   const [clockTime, setClockTime] = useState(() => new Date())
   const [sessionReady, setSessionReady] = useState(!isSupabaseConfigured)
   const [signedIn, setSignedIn] = useState(!isSupabaseConfigured)
+  const [staffRole, setStaffRole] = useState<'admin' | 'kasir' | 'teknisi'>('kasir')
   const [serviceForm, setServiceForm] = useState({ customer: '', phone: '', device: '', issue: '', cost: '' })
+
+  useEffect(() => {
+    if (!accountMenuOpen) return
+    const closeMenu = (event: MouseEvent) => { if (!(event.target as HTMLElement).closest('.profile-edit-trigger') && !accountMenuRef.current?.contains(event.target as Node)) setAccountMenuOpen(false) }
+    const closeOnEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') setAccountMenuOpen(false) }
+    document.addEventListener('mousedown', closeMenu)
+    document.addEventListener('keydown', closeOnEscape)
+    return () => { document.removeEventListener('mousedown', closeMenu); document.removeEventListener('keydown', closeOnEscape) }
+  }, [accountMenuOpen])
+
+  useEffect(() => {
+    if (!supabase || !signedIn) return
+    let active = true
+    const loadChats = async () => {
+      const { data } = await supabase!.from('service_chat_messages').select('*').order('created_at', { ascending: true }).limit(1000)
+      if (active && data) setServiceChats(data as typeof serviceChats)
+    }
+    void loadChats()
+    const timer = window.setInterval(() => void loadChats(), 4000)
+    const channel = supabase.channel('admin-service-chat-inbox').on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'service_chat_messages' }, () => void loadChats()).subscribe()
+    return () => { active = false; window.clearInterval(timer); void supabase!.removeChannel(channel) }
+  }, [signedIn])
+
+  async function sendAdminChatMessage(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const thread = serviceChats.find((chat) => chat.ticket_id === selectedChatTicket)?.thread_id
+    if (!supabase || !thread || !adminChatText.trim()) return
+    const { error } = await supabase.rpc('reply_service_chat_message', { p_thread_id: thread, p_message: adminChatText.trim() })
+    if (error) setNotice(`Pesan tidak terkirim: ${error.message}`)
+    else { setAdminChatText(''); const { data } = await supabase.from('service_chat_messages').select('*').order('created_at', { ascending: true }).limit(1000); if (data) setServiceChats(data as typeof serviceChats) }
+  }
+
+  async function markChatRead(ticketId: string) {
+    const thread = serviceChats.find((chat) => chat.ticket_id === ticketId)?.thread_id
+    if (!thread) return
+    const readAt = new Date().toISOString()
+    setServiceChats((chats) => chats.map((chat) => chat.ticket_id === ticketId && chat.sender === 'customer' && !chat.read_at ? { ...chat, read_at: readAt } : chat))
+    if (supabase) {
+      const { error } = await supabase.rpc('mark_service_chat_read', { p_thread_id: thread })
+      if (error) setNotice(`Status baca chat belum tersimpan: ${error.message}`)
+    }
+  }
+
+  useEffect(() => {
+    if (selectedChatTicket && serviceChats.some((chat) => chat.ticket_id === selectedChatTicket && chat.sender === 'customer' && !chat.read_at)) void markChatRead(selectedChatTicket)
+  }, [selectedChatTicket, serviceChats])
+
+  async function saveNewPassword(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (newPassword.length < 6) { setNotice('Kata sandi minimal 6 karakter.'); return }
+    if (newPassword !== confirmPassword) { setNotice('Konfirmasi kata sandi belum sama.'); return }
+    if (!supabase) { setNotice('Perubahan kata sandi memerlukan akun yang terhubung.'); return }
+    const { error } = await supabase.auth.updateUser({ password: newPassword })
+    if (error) setNotice(`Kata sandi gagal diperbarui: ${error.message}`)
+    else { setNotice('Kata sandi berhasil diperbarui.'); setPasswordOpen(false); setNewPassword(''); setConfirmPassword('') }
+  }
   const [selectedServiceTicketId, setSelectedServiceTicketId] = useState<string | null>(null)
   const subtotal = cart.reduce((sum, line) => sum + line.price * line.quantity, 0)
+  const appliedDiscount = Math.min(subtotal, Math.max(0, discount))
+  const payableTotal = subtotal - appliedDiscount
   const totalQty = cart.reduce((sum, line) => sum + line.quantity, 0)
   const hour = clockTime.getHours()
   const timeGreeting = hour >= 5 && hour < 11 ? 'pagi' : hour < 15 && hour >= 11 ? 'siang' : hour < 19 && hour >= 15 ? 'sore' : 'malam'
   const firstName = profile.name.trim().split(/\s+/)[0] || 'Aditya'
   const currentDate = new Intl.DateTimeFormat('id-ID', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(clockTime)
-  const validSales = sales.filter((sale) => !['cancelled', 'canceled', 'dibatalkan', 'batal'].includes(sale.status.toLowerCase()))
+  const validSales = sales.filter((sale) => !['cancelled', 'canceled', 'dibatalkan', 'batal', 'returned'].includes(sale.status.toLowerCase()))
   const yesterday = new Date(clockTime)
   yesterday.setDate(yesterday.getDate() - 1)
   const salesToday = validSales.filter((sale) => new Date(sale.created_at).toDateString() === clockTime.toDateString())
@@ -159,7 +246,7 @@ function PointOfSale() {
     return `${percentage > 0 ? '+' : ''}${new Intl.NumberFormat('id-ID', { maximumFractionDigits: 1 }).format(percentage)}%`
   }
   const ticketsToHandle = tickets.filter((ticket) => !['Selesai', 'Dibatalkan'].includes(ticket.status)).length
-  const lowStockProducts = products.filter((product) => product.stock <= 5).length
+  const lowStockProducts = products.filter((product) => product.stock <= lowStockThreshold).length
   const reportStart = new Date(`${reportStartDate}T00:00:00`)
   const reportEnd = new Date(`${reportEndDate}T23:59:59.999`)
   const reportSales = sales.filter((sale) => {
@@ -170,6 +257,19 @@ function PointOfSale() {
     ? new Intl.DateTimeFormat('id-ID', { day: '2-digit', month: 'long', year: 'numeric' }).format(reportStart)
     : `${new Intl.DateTimeFormat('id-ID', { day: '2-digit', month: 'short', year: 'numeric' }).format(reportStart)} – ${new Intl.DateTimeFormat('id-ID', { day: '2-digit', month: 'short', year: 'numeric' }).format(reportEnd)}`
   const filtered = useMemo(() => products.filter((item) => (category === 'Semua' || item.category === category) && `${item.name} ${item.sku}`.toLowerCase().includes(query.toLowerCase())), [category, products, query])
+  const productsPerPage = 20
+  const totalProductPages = Math.max(1, Math.ceil(filtered.length / productsPerPage))
+  const visibleProducts = filtered.slice((productPage - 1) * productsPerPage, productPage * productsPerPage)
+  useEffect(() => { setProductPage((page) => Math.min(page, totalProductPages)) }, [totalProductPages])
+  useEffect(() => { const storedThreshold = Number(localStorage.getItem('rap-low-stock-threshold')); if (Number.isFinite(storedThreshold) && storedThreshold >= 0) setLowStockThreshold(storedThreshold) }, [])
+  useEffect(() => {
+    const current = Object.fromEntries(products.filter((product) => product.stock <= lowStockThreshold).map((product) => [product.id, product.stock]))
+    const previous = lowStockSnapshot.current
+    lowStockSnapshot.current = current
+    if (!previous) return
+    const newlyLow = products.filter((product) => current[product.id] !== undefined && previous[product.id] === undefined)
+    if (newlyLow.length) setNotice(`Peringatan stok menipis: ${newlyLow.map((product) => product.name).join(', ')}.`)
+  }, [products, lowStockThreshold])
   const availableServiceTickets = tickets.filter((ticket) => {
     const linkedInvoice = sales.find((sale) => sale.service_ticket_id === ticket.id || (
       normalizeCustomerName(sale.customer_name || '') === normalizeCustomerName(ticket.customer_name)
@@ -185,8 +285,16 @@ function PointOfSale() {
   useEffect(() => {
     try {
       const saved = localStorage.getItem('rap-store-settings')
-      if (saved) { const parsed = JSON.parse(saved); setStoreName(parsed.storeName || 'RAP Komputer'); setStoreBranch(parsed.storeBranch || 'Cabang Makassar') }
+      if (saved) { const parsed = JSON.parse(saved); setStoreName(parsed.storeName || 'RAP Komputer'); setStoreBranch(parsed.storeBranch || 'Cabang Makassar'); setWhatsappNumber(parsed.whatsappNumber || '082171946048') }
     } catch { /* Ignore invalid local settings and use the defaults. */ }
+    if (supabase) void supabase.rpc('get_public_store_info').then(({ data, error }) => {
+      const settings = data?.[0]
+      if (!error && settings) {
+        setStoreName(settings.store_name || 'RAP Komputer')
+        setStoreBranch(settings.service_center || 'Makassar')
+        setWhatsappNumber(settings.whatsapp_number || '082171946048')
+      }
+    })
   }, [])
 
   useEffect(() => {
@@ -198,13 +306,37 @@ function PointOfSale() {
   useEffect(() => {
     if (!supabase) return
     const client = supabase
+    const loadStaffRole = async () => { const { data, error } = await client.rpc('current_staff_role'); if (!error && ['admin', 'kasir', 'teknisi'].includes(data)) setStaffRole(data as 'admin' | 'kasir' | 'teknisi') }
     const loadProducts = () => client.from('products').select('id,name,specification,category,sku,price,stock,image_url').order('name').then(({ data }) => {
       if (data?.length) setProducts(data.map((item, index) => ({ ...item, price: Number(item.price), stock: Number(item.stock), icon: startingProducts[index % startingProducts.length].icon, color: startingProducts[index % startingProducts.length].color })))
     })
-    client.auth.getSession().then(({ data }) => { setSignedIn(Boolean(data.session)); setSessionReady(true); if (data.session) { void loadProducts(); void loadWorkspaceData(); setProfile({ name: data.session.user.user_metadata?.full_name || data.session.user.email?.split('@')[0] || 'Pengguna', email: data.session.user.email || '', password: '', avatarUrl: data.session.user.user_metadata?.avatar_url || '' }) } })
-    const { data: authListener } = client.auth.onAuthStateChange((_event, session) => { setSignedIn(Boolean(session)); if (session) { void loadProducts(); void loadWorkspaceData(); setProfile((old) => ({ ...old, name: session.user.user_metadata?.full_name || session.user.email?.split('@')[0] || 'Pengguna', email: session.user.email || '', avatarUrl: session.user.user_metadata?.avatar_url || '' })) } })
+    client.auth.getSession().then(({ data }) => { setSignedIn(Boolean(data.session)); setSessionReady(true); if (data.session) { void loadStaffRole(); void loadProducts(); void loadWorkspaceData(); setProfile({ name: data.session.user.user_metadata?.full_name || data.session.user.email?.split('@')[0] || 'Pengguna', email: data.session.user.email || '', password: '', avatarUrl: data.session.user.user_metadata?.avatar_url || '' }) } })
+    const { data: authListener } = client.auth.onAuthStateChange((_event, session) => { setSignedIn(Boolean(session)); if (session) { void loadStaffRole(); void loadProducts(); void loadWorkspaceData(); setProfile((old) => ({ ...old, name: session.user.user_metadata?.full_name || session.user.email?.split('@')[0] || 'Pengguna', email: session.user.email || '', avatarUrl: session.user.user_metadata?.avatar_url || '' })) } else setStaffRole('kasir') })
     return () => authListener.subscription.unsubscribe()
   }, [])
+
+  useEffect(() => {
+    if (!supabase || !signedIn) return
+    const client = supabase
+    const presenceId = crypto.randomUUID()
+    let active = true
+    const touchPresence = (reportError = false) => {
+      if (active && document.visibilityState !== 'hidden') {
+        void client.rpc('touch_staff_presence', { p_presence_id: presenceId }).then(({ error }) => {
+          if (active && reportError && error) setNotice(`Status online belum tercatat: ${error.message}. Jalankan ulang operational_features.sql di Supabase.`)
+        })
+      }
+    }
+    touchPresence(true)
+    const timer = window.setInterval(touchPresence, 30_000)
+    document.addEventListener('visibilitychange', touchPresence)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', touchPresence)
+      void client.rpc('clear_staff_presence', { p_presence_id: presenceId })
+    }
+  }, [signedIn])
 
   useEffect(() => {
     const timer = window.setInterval(() => setClockTime(new Date()), 30_000)
@@ -253,11 +385,62 @@ function PointOfSale() {
     }
   }, [scanMode])
 
+  useEffect(() => {
+    if (!newServiceTicket?.tracking_token) return
+    const trackingUrl = `${window.location.origin}/tracking`
+    let active = true
+    setNewServiceQr('')
+    setNewServiceShareImage('')
+    void toDataURL(trackingUrl, { width: 280, margin: 2, errorCorrectionLevel: 'H' })
+      .then((image) => {
+        if (!active) return
+        setNewServiceQr(image)
+        const qr = new Image()
+        qr.onload = () => {
+          if (!active) return
+          const canvas = document.createElement('canvas')
+          canvas.width = 320
+          canvas.height = 370
+          const context = canvas.getContext('2d')
+          if (!context) return
+          context.fillStyle = '#ffffff'
+          context.fillRect(0, 0, canvas.width, canvas.height)
+          context.drawImage(qr, 20, 10, 280, 280)
+          context.fillStyle = '#252638'
+          context.textAlign = 'center'
+          context.font = 'bold 22px Arial'
+          context.fillText(newServiceTicket.ticket_no, 160, 325)
+          context.fillStyle = '#74758a'
+          context.font = 'bold 11px Arial'
+          context.fillText('NOMOR TIKET / NOMOR ANTREAN', 160, 350)
+          setNewServiceShareImage(canvas.toDataURL('image/jpeg', 0.94))
+        }
+        qr.src = image
+      })
+      .catch(() => { if (active) setNotice('Tiket tersimpan, tetapi barcode gagal dibuat. Coba buka ulang tiket dari menu Service.') })
+    return () => { active = false }
+  }, [newServiceTicket])
+
+  async function shareServiceTicketImage() {
+    if (!newServiceTicket || !newServiceShareImage) return
+    const trackingUrl = `${window.location.origin}/tracking`
+    const message = `Halo ${newServiceTicket.customer_name}, berikut QR untuk memantau service ${newServiceTicket.device}. Nomor tiket: ${newServiceTicket.ticket_no}. Scan QR pada gambar untuk melihat status dan antrean. Terima kasih, RAP Komputer.\n${trackingUrl}`
+    const download = document.createElement('a')
+    download.href = newServiceShareImage
+    download.download = `${newServiceTicket.ticket_no}.jpg`
+    download.click()
+    const digits = (newServiceTicket.customer_phone || '').replace(/\D/g, '')
+    const phone = digits.startsWith('0') ? `62${digits.slice(1)}` : digits.startsWith('8') ? `62${digits}` : digits
+    const whatsappUrl = `whatsapp://send${phone ? `?phone=${phone}&text=${encodeURIComponent(message)}` : `?text=${encodeURIComponent(message)}`}`
+    window.location.href = whatsappUrl
+    setNotice(`WhatsApp dibuka${phone ? ` ke ${newServiceTicket.customer_phone}` : ''} dengan teks template. JPG ${newServiceTicket.ticket_no} diunduh; lampirkan JPG tersebut di chat.`)
+  }
+
   async function loadWorkspaceData() {
     if (!supabase) return
     const [ticketResult, salesResult, saleItemResult, serviceCustomers, saleCustomers] = await Promise.all([
-      supabase.from('service_tickets').select('id,ticket_no,customer_name,customer_phone,device,issue,status,estimated_cost,created_at,invoice_printed_at').order('created_at', { ascending: false }),
-      supabase.from('sales').select('id,invoice_no,customer_name,customer_phone,total,payment_method,status,created_at,service_ticket_id,receipt_printed_at,invoice_saved_at').order('created_at', { ascending: false }),
+      supabase.from('service_tickets').select('id,ticket_no,customer_name,customer_phone,device,issue,status,estimated_cost,created_at,tracking_token,invoice_printed_at').order('created_at', { ascending: false }),
+      supabase.from('sales').select('id,invoice_no,customer_name,customer_phone,total,discount,payment_method,status,created_at,service_ticket_id,receipt_printed_at,invoice_saved_at').order('created_at', { ascending: false }),
       supabase.from('sale_items').select('id,sale_id,product_id,product_name,specification,quantity,unit_price,line_total').order('id'),
       supabase.from('service_tickets').select('customer_name,customer_phone').order('created_at', { ascending: false }),
       supabase.from('sales').select('customer_name,customer_phone').order('created_at', { ascending: false }),
@@ -267,7 +450,7 @@ function PointOfSale() {
     if (salesResult.error) setNotice(`Data laporan gagal dimuat: ${salesResult.error.message}`)
     else {
       const servicePhones = new Map((ticketResult.data || []).map((ticket) => [ticket.id, ticket.customer_phone || '']))
-      setSales((salesResult.data || []).map((item) => ({ ...item, total: Number(item.total), customer_phone: item.customer_phone || servicePhones.get(item.service_ticket_id || '') || null })))
+      setSales((salesResult.data || []).map((item) => ({ ...item, total: Number(item.total), discount: Number(item.discount || 0), customer_phone: item.customer_phone || servicePhones.get(item.service_ticket_id || '') || null })))
     }
     if (saleItemResult.error) setNotice(`Rincian invoice gagal dimuat: ${saleItemResult.error.message}`)
     else {
@@ -283,6 +466,12 @@ function PointOfSale() {
     const unique = new Map<string, { name: string; phone: string; source: string }>()
     combined.forEach((item) => { const key = `${item.name.toLowerCase()}|${item.phone}`; if (!unique.has(key)) unique.set(key, item) })
     setCustomers([...unique.values()])
+    const [movementResult, returnResult] = await Promise.all([
+      supabase.from('stock_movements').select('id,product_name,quantity_change,reason,reference,actor_name,created_at').order('created_at', { ascending: false }).limit(100),
+      supabase.from('sale_returns').select('sale_item_id,quantity'),
+    ])
+    if (!movementResult.error) setStockMovements(movementResult.data || [])
+    if (!returnResult.error) setReturnedQuantities((returnResult.data || []).reduce((result: Record<string, number>, row: ReturnRecord) => { if (row.sale_item_id) result[row.sale_item_id] = (result[row.sale_item_id] || 0) + Number(row.quantity); return result }, {}))
   }
 
   async function loadProducts() {
@@ -316,10 +505,11 @@ function PointOfSale() {
       return
     }
     const totalMatches = Number(payload.total) === Number(sale.total)
+    const returned = isReturnedStatus(sale.status)
     const qrDate = typeof payload.date === 'string' ? new Date(payload.date).getTime() : Number.NaN
     const saleDate = new Date(sale.created_at).getTime()
     const dateMatches = Number.isFinite(qrDate) && qrDate === saleDate
-    const valid = totalMatches && dateMatches
+    const valid = !returned && totalMatches && dateMatches
     setInvoiceVerification({
       valid,
       invoice: invoiceNo,
@@ -327,7 +517,7 @@ function PointOfSale() {
       date: sale.created_at,
       payment: sale.payment_method,
       total: sale.total,
-      details: valid ? 'Nomor invoice, tanggal, dan total sesuai dengan data transaksi RAP Computer.' : 'Data QR berbeda dari invoice tersimpan. Periksa kembali nomor, tanggal, dan total transaksi.',
+      details: returned ? 'Invoice ini tidak valid karena barang pada transaksi telah diretur.' : valid ? 'Nomor invoice, tanggal, dan total sesuai dengan data transaksi RAP Computer.' : 'Data QR berbeda dari invoice tersimpan. Periksa kembali nomor, tanggal, dan total transaksi.',
     })
   }
   const adjust = (id: string, change: number) => setCart((lines) => lines.map((line) => line.id === id ? { ...line, quantity: line.quantity + change } : line).filter((line) => line.quantity > 0))
@@ -338,7 +528,7 @@ function PointOfSale() {
     const invoiceCustomerPhone = customerPhone.trim()
     const existingInvoice = selectedServiceTicketId ? sales.find((sale) => sale.service_ticket_id === selectedServiceTicketId) : undefined
     if (existingInvoice) {
-      setReceipt({ invoice: existingInvoice.invoice_no, date: existingInvoice.created_at, customer: existingInvoice.customer_name || invoiceCustomer, customerPhone: existingInvoice.customer_phone || '', payment: existingInvoice.payment_method, items: (saleItems[existingInvoice.id] || []).map((item) => ({ id: item.id, name: item.product_name, specification: item.specification || (item.product_id ? products.find((product) => product.id === item.product_id)?.specification : '') || '', quantity: item.quantity, price: item.unit_price })), total: existingInvoice.total, serviceTicketId: selectedServiceTicketId, saleId: existingInvoice.id })
+      setReceipt({ invoice: existingInvoice.invoice_no, date: existingInvoice.created_at, customer: existingInvoice.customer_name || invoiceCustomer, customerPhone: existingInvoice.customer_phone || '', payment: existingInvoice.payment_method, items: (saleItems[existingInvoice.id] || []).map((item) => ({ id: item.id, name: item.product_name, specification: item.specification || (item.product_id ? products.find((product) => product.id === item.product_id)?.specification : '') || '', quantity: item.quantity, price: item.unit_price })), total: existingInvoice.total, discount: existingInvoice.discount || 0, serviceTicketId: selectedServiceTicketId, saleId: existingInvoice.id, status: existingInvoice.status })
       setCart([])
       setSelectedServiceTicketId(null)
       setCustomer('Pelanggan umum')
@@ -352,28 +542,29 @@ function PointOfSale() {
     if (supabase) {
       const client = supabase
       const savedAt = new Date().toISOString()
-      const { data, error } = await client.from('sales').insert({ invoice_no: invoice, customer_name: invoiceCustomer, customer_phone: invoiceCustomerPhone || null, subtotal, total: subtotal, payment_method: payment, status: 'paid', service_ticket_id: selectedServiceTicketId, invoice_saved_at: savedAt }).select('id').single()
-      if (error) { setNotice(`Transaksi gagal: ${error.message}`); return }
-      if (data) {
-        completedSaleId = data.id
-        const { data: insertedItems, error: itemError } = await client.from('sale_items').insert(cart.map((line) => ({ sale_id: data.id, product_id: line.id.startsWith('service:') ? null : line.id, product_name: line.name, specification: line.specification?.trim() || '', quantity: line.quantity, unit_price: line.price, line_total: line.price * line.quantity }))).select('id,sale_id,product_id,product_name,specification,quantity,unit_price,line_total')
-        if (itemError) { setNotice(`Transaksi tersimpan, tetapi rincian gagal: ${itemError.message}`); return }
-        await Promise.all(cart.filter((line) => !line.id.startsWith('service:')).map((line) => client.from('products').update({ stock: Math.max(0, line.stock - line.quantity) }).eq('id', line.id)))
-        setSales((items) => [{ id: data.id, invoice_no: invoice, customer_name: invoiceCustomer, customer_phone: invoiceCustomerPhone || null, total: subtotal, payment_method: payment, status: 'paid', created_at: savedAt, service_ticket_id: selectedServiceTicketId, receipt_printed_at: null, invoice_saved_at: savedAt }, ...items])
-        setSaleItems((items) => ({ ...items, [data.id]: (insertedItems || []).map((item) => ({ ...item, quantity: Number(item.quantity), unit_price: Number(item.unit_price), line_total: Number(item.line_total) })) }))
+      const { data: saleId, error } = await client.rpc('create_sale_with_stock', {
+        p_sale: { invoice_no: invoice, customer_name: invoiceCustomer, customer_phone: invoiceCustomerPhone || null, subtotal, discount: appliedDiscount, total: payableTotal, payment_method: payment, service_ticket_id: selectedServiceTicketId, invoice_saved_at: savedAt },
+        p_items: cart.map((line) => ({ product_id: line.id.startsWith('service:') ? null : line.id, product_name: line.name, specification: line.specification?.trim() || '', quantity: line.quantity, unit_price: line.price, line_total: line.price * line.quantity })),
+      })
+      if (error || !saleId) { setNotice(`Transaksi gagal: ${error?.message || 'Respons server tidak valid.'}`); return }
+      completedSaleId = saleId as string
+      const { data: insertedItems, error: itemError } = await client.from('sale_items').select('id,sale_id,product_id,product_name,specification,quantity,unit_price,line_total').eq('sale_id', saleId)
+      if (itemError) { setNotice(`Transaksi tersimpan, tetapi rincian gagal dimuat: ${itemError.message}`); return }
+      setSales((items) => [{ id: saleId as string, invoice_no: invoice, customer_name: invoiceCustomer, customer_phone: invoiceCustomerPhone || null, total: payableTotal, discount: appliedDiscount, payment_method: payment, status: 'paid', created_at: savedAt, service_ticket_id: selectedServiceTicketId, receipt_printed_at: null, invoice_saved_at: savedAt }, ...items])
+      setSaleItems((items) => ({ ...items, [saleId as string]: (insertedItems || []).map((item) => ({ ...item, quantity: Number(item.quantity), unit_price: Number(item.unit_price), line_total: Number(item.line_total) })) }))
         if (invoiceCustomer !== 'Pelanggan umum') setCustomers((items) => items.some((item) => item.name === invoiceCustomer) ? items : [{ name: invoiceCustomer, phone: invoiceCustomerPhone, source: 'Transaksi' }, ...items])
         setProducts((items) => items.map((item) => { const line = cart.find((entry) => entry.id === item.id); return line ? { ...item, stock: Math.max(0, item.stock - line.quantity) } : item }))
-      }
     } else {
       const id = crypto.randomUUID()
       completedSaleId = id
       const savedAt = new Date().toISOString()
-      setSales((items) => [{ id, invoice_no: invoice, customer_name: invoiceCustomer, customer_phone: invoiceCustomerPhone || null, total: subtotal, payment_method: payment, status: 'paid', created_at: savedAt, service_ticket_id: selectedServiceTicketId, invoice_saved_at: savedAt }, ...items])
+      setSales((items) => [{ id, invoice_no: invoice, customer_name: invoiceCustomer, customer_phone: invoiceCustomerPhone || null, total: payableTotal, payment_method: payment, status: 'paid', created_at: savedAt, service_ticket_id: selectedServiceTicketId, invoice_saved_at: savedAt }, ...items])
       setSaleItems((items) => ({ ...items, [id]: cart.map((line, index) => ({ id: `${id}-${index}`, sale_id: id, product_id: line.id.startsWith('service:') ? null : line.id, product_name: line.name, specification: line.specification?.trim() || '', quantity: line.quantity, unit_price: line.price, line_total: line.price * line.quantity })) }))
       setProducts((items) => items.map((item) => { const line = cart.find((entry) => entry.id === item.id); return line ? { ...item, stock: Math.max(0, item.stock - line.quantity) } : item }))
       if (invoiceCustomer !== 'Pelanggan umum') setCustomers((items) => items.some((item) => item.name === invoiceCustomer) ? items : [{ name: invoiceCustomer, phone: invoiceCustomerPhone, source: 'Transaksi' }, ...items])
     }
-    setReceipt({ invoice, date: new Date().toISOString(), customer: invoiceCustomer, customerPhone: invoiceCustomerPhone, payment, items: cart.map((line) => ({ id: line.id, name: line.name, specification: line.specification || '', quantity: line.quantity, price: line.price })), total: subtotal, serviceTicketId: selectedServiceTicketId, saleId: completedSaleId })
+    if (supabase) void Promise.all([loadWorkspaceData(), loadProducts()])
+    setReceipt({ invoice, date: new Date().toISOString(), customer: invoiceCustomer, customerPhone: invoiceCustomerPhone, payment, items: cart.map((line) => ({ id: line.id, name: line.name, specification: line.specification || '', quantity: line.quantity, price: line.price })), total: payableTotal, discount: appliedDiscount, serviceTicketId: selectedServiceTicketId, saleId: completedSaleId, status: 'paid' })
     setNotice(isSupabaseConfigured ? 'Transaksi berhasil disimpan ke Supabase.' : 'Transaksi demo berhasil. Hubungkan Supabase untuk menyimpan data.')
     setCart([])
     setSelectedServiceTicketId(null)
@@ -381,28 +572,35 @@ function PointOfSale() {
     setCustomerOption('general')
     setCustomerPhone('')
     setWalkInName('')
+    setDiscount(0)
   }
 
   async function createServiceTicket(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const ticketNo = `SRV-${new Date().toISOString().slice(2, 10).replaceAll('-', '')}-${Math.floor(100 + Math.random() * 900)}`
+    let createdTicket: ServiceTicket
     if (supabase) {
-      const { data, error } = await supabase.from('service_tickets').insert({ ticket_no: ticketNo, customer_name: serviceForm.customer, customer_phone: serviceForm.phone, device: serviceForm.device, issue: serviceForm.issue, estimated_cost: Number(serviceForm.cost) || 0 }).select('id,ticket_no,customer_name,customer_phone,device,issue,status,estimated_cost,created_at').single()
+      const { data, error } = await supabase.from('service_tickets').insert({ ticket_no: ticketNo, customer_name: serviceForm.customer, customer_phone: serviceForm.phone, device: serviceForm.device, issue: serviceForm.issue, estimated_cost: Number(serviceForm.cost) || 0 }).select('id,ticket_no,customer_name,customer_phone,device,issue,status,estimated_cost,created_at,tracking_token').single()
       if (error) { setNotice(`Tiket gagal disimpan: ${error.message}`); return }
-      if (data) setTickets((items) => [{ ...data, estimated_cost: Number(data.estimated_cost) }, ...items])
+      if (!data) { setNotice('Tiket tersimpan tetapi detailnya tidak dapat dibaca.'); return }
+      createdTicket = { ...data, estimated_cost: Number(data.estimated_cost) }
+      setTickets((items) => [createdTicket, ...items])
     } else {
-      setTickets((items) => [{ id: crypto.randomUUID(), ticket_no: ticketNo, customer_name: serviceForm.customer, customer_phone: serviceForm.phone || null, device: serviceForm.device, issue: serviceForm.issue || null, status: 'Menunggu', estimated_cost: Number(serviceForm.cost) || 0, created_at: new Date().toISOString() }, ...items])
+      createdTicket = { id: crypto.randomUUID(), ticket_no: ticketNo, tracking_token: crypto.randomUUID().replaceAll('-', ''), customer_name: serviceForm.customer, customer_phone: serviceForm.phone || null, device: serviceForm.device, issue: serviceForm.issue || null, status: 'Menunggu', estimated_cost: Number(serviceForm.cost) || 0, created_at: new Date().toISOString() }
+      setTickets((items) => [createdTicket, ...items])
     }
     setCustomers((items) => items.some((item) => item.name.toLowerCase() === serviceForm.customer.trim().toLowerCase() && item.phone === serviceForm.phone) ? items : [{ name: serviceForm.customer.trim(), phone: serviceForm.phone, source: 'Service' }, ...items])
     setServiceOpen(false)
     setActiveNav('Service')
     setServiceForm({ customer: '', phone: '', device: '', issue: '', cost: '' })
+    setNewServiceQr('')
+    setNewServiceTicket(createdTicket)
     setNotice(isSupabaseConfigured ? `Tiket ${ticketNo} berhasil dibuat.` : `Tiket demo ${ticketNo} berhasil dibuat.`)
   }
 
   async function changeTicketStatus(ticket: ServiceTicket, status: string) {
     if (supabase) {
-      const { error } = await supabase.from('service_tickets').update({ status }).eq('id', ticket.id)
+      const { error } = await supabase.from('service_tickets').update({ status, updated_at: new Date().toISOString() }).eq('id', ticket.id)
       if (error) { setNotice(`Status tiket gagal diperbarui: ${error.message}`); return }
     }
     setTickets((items) => items.map((item) => item.id === ticket.id ? { ...item, status } : item))
@@ -424,7 +622,7 @@ function PointOfSale() {
       } else imageUrl = productImagePreview
     }
     const productSku = productForm.id ? productForm.sku.trim() : nextProductSku(productForm.category, products)
-    const values = { name: productForm.name.trim(), specification: productForm.specification.trim(), category: productForm.category, sku: productSku || null, price: Number(productForm.price) || 0, stock: Number(productForm.stock) || 0, image_url: imageUrl }
+    const values = { name: productForm.name.trim(), specification: productForm.specification.trim(), category: productForm.category, sku: productSku || null, price: Number(productForm.price) || 0, stock: productForm.id ? products.find((item) => item.id === productForm.id)?.stock ?? 0 : Number(productForm.stock) || 0, image_url: imageUrl }
     if (supabase) {
       const query = productForm.id
         ? supabase.from('products').update(values).eq('id', productForm.id).select('id,name,specification,category,sku,price,stock,image_url').single()
@@ -460,14 +658,92 @@ function PointOfSale() {
   async function adjustStock(product: Product, delta: number) {
     const stock = Math.max(0, product.stock + delta)
     if (supabase) {
-      const { error } = await supabase.from('products').update({ stock }).eq('id', product.id)
+      const { data, error } = await supabase.rpc('adjust_product_stock', { p_product_id: product.id, p_delta: delta, p_reason: 'Penyesuaian manual', p_reference: null })
       if (error) { setNotice(`Stok gagal diperbarui: ${error.message}`); return }
+      setProducts((items) => items.map((item) => item.id === product.id ? { ...item, stock: Number(data) } : item))
+      await loadWorkspaceData()
+      return
     }
     setProducts((items) => items.map((item) => item.id === product.id ? { ...item, stock } : item))
+    const movement = { product_id: product.id, product_name: product.name, quantity_change: stock - product.stock, reason: 'Penyesuaian manual', reference: null }
+    if (supabase) {
+      const { data } = await supabase.from('stock_movements').insert(movement).select('id,product_name,quantity_change,reason,reference,created_at').single()
+      if (data) setStockMovements((items) => [data, ...items])
+    } else setStockMovements((items) => [{ ...movement, id: crypto.randomUUID(), created_at: new Date().toISOString() }, ...items])
+  }
+
+  async function logoutStaff() {
+    if (!supabase) return
+    await supabase.rpc('clear_staff_presence', { p_presence_id: null })
+    await supabase.auth.signOut()
+    void navigate({ to: '/login' })
+  }
+
+  async function savePublicStoreSettings() {
+    const values = { storeName: storeName.trim() || 'RAP Komputer', storeBranch: storeBranch.trim() || 'Makassar', whatsappNumber: whatsappNumber.trim() }
+    localStorage.setItem('rap-store-settings', JSON.stringify(values))
+    if (supabase) {
+      const { data: authData } = await supabase.auth.getUser()
+      const { error } = await supabase.from('store_settings').upsert({
+        id: true,
+        store_name: values.storeName,
+        service_center: values.storeBranch,
+        whatsapp_number: values.whatsappNumber,
+        updated_at: new Date().toISOString(),
+        updated_by: authData.user?.id || null,
+      }, { onConflict: 'id' })
+      if (error) {
+        setNotice(`Pengaturan hanya tersimpan di perangkat ini. Simpan di database gagal: ${error.message}`)
+        return
+      }
+    }
+    setStoreName(values.storeName)
+    setStoreBranch(values.storeBranch)
+    setNotice('Pengaturan service center, status admin, dan kontak WhatsApp berhasil disimpan.')
+  }
+
+  function exportBackup() {
+    const backup = { exportedAt: new Date().toISOString(), products, sales, saleItems, tickets, customers, stockMovements }
+    const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }))
+    const link = document.createElement('a'); link.href = url; link.download = `rap-komputer-backup-${toLocalDateInputValue(new Date())}.json`; link.click(); URL.revokeObjectURL(url)
+    setNotice('Cadangan data berhasil diunduh.')
+  }
+
+  function exportCsv() {
+    const rows = [['Invoice', 'Pelanggan', 'Telepon', 'Pembayaran', 'Status', 'Total', 'Tanggal'], ...reportSales.map((sale) => [sale.invoice_no, sale.customer_name || 'Pelanggan umum', sale.customer_phone || '', sale.payment_method, sale.status, String(sale.total), sale.created_at])]
+    const csv = rows.map((row) => row.map((value) => `"${String(value).replaceAll('"', '""')}"`).join(',')).join('\r\n')
+    const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8' }))
+    const link = document.createElement('a'); link.href = url; link.download = `laporan-${reportStartDate}-${reportEndDate}.csv`; link.click(); URL.revokeObjectURL(url)
+  }
+
+  async function processReturn(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!returnDraft) return
+    const { item, saleId } = returnDraft
+    const alreadyReturned = returnedQuantities[item.id] || 0
+    const qty = Math.min(item.quantity - alreadyReturned, Math.max(1, returnQuantity))
+    if (qty < 1) { setNotice('Semua jumlah barang ini sudah diretur.'); setReturnDraft(null); return }
+    const product = products.find((entry) => entry.id === item.product_id)
+    let refund = qty * item.unit_price
+    let updatedTotal: number | undefined
+    let updatedStatus: string | undefined
+    if (supabase) {
+      const { data, error } = await supabase.rpc('process_sale_return', { p_sale_item_id: item.id, p_quantity: qty, p_reason: returnReason })
+      if (error) { setNotice(`Retur gagal disimpan: ${error.message}`); return }
+      refund = Number(data?.refund_amount ?? refund)
+      updatedTotal = Number(data?.total)
+      updatedStatus = data?.status
+    }
+    if (product) setProducts((items) => items.map((entry) => entry.id === product.id ? { ...entry, stock: entry.stock + qty } : entry))
+    setReturnedQuantities((items) => ({ ...items, [item.id]: alreadyReturned + qty }))
+    setSales((items) => items.map((sale) => sale.id === saleId ? { ...sale, total: updatedTotal ?? Math.max(0, sale.total - refund), status: updatedStatus ?? 'partially_returned' } : sale))
+    if (supabase) void Promise.all([loadWorkspaceData(), loadProducts()])
+    setReturnDraft(null); setReturnReason(''); setReturnQuantity(1)
+    setNotice(`Retur ${qty} ${item.product_name} dicatat. Pengembalian dana: ${rupiah(refund)}.`)
   }
 
   function getExistingInvoiceReceipt(sale: SaleRecord): Receipt {
-    return { invoice: sale.invoice_no, date: sale.created_at, customer: sale.customer_name || 'Pelanggan umum', customerPhone: sale.customer_phone || '', payment: sale.payment_method, items: (saleItems[sale.id] || []).map((item) => ({ id: item.id, name: item.product_name, specification: item.specification || (item.product_id ? products.find((product) => product.id === item.product_id)?.specification : '') || '', quantity: item.quantity, price: item.unit_price })), total: sale.total, serviceTicketId: sale.service_ticket_id, saleId: sale.id, printedAt: new Date().toISOString(), printCount: Number(window.localStorage.getItem(invoicePrintCountKey(sale.invoice_no)) || 0) }
+    return { invoice: sale.invoice_no, date: sale.created_at, customer: sale.customer_name || 'Pelanggan umum', customerPhone: sale.customer_phone || '', payment: sale.payment_method, items: (saleItems[sale.id] || []).map((item) => ({ id: item.id, name: item.product_name, specification: item.specification || (item.product_id ? products.find((product) => product.id === item.product_id)?.specification : '') || '', quantity: item.quantity, price: item.unit_price })), total: sale.total, discount: sale.discount || 0, serviceTicketId: sale.service_ticket_id, saleId: sale.id, status: sale.status, printedAt: new Date().toISOString(), printCount: Number(window.localStorage.getItem(invoicePrintCountKey(sale.invoice_no)) || 0) }
   }
 
   function printExistingInvoice(sale: SaleRecord) {
@@ -530,6 +806,15 @@ function PointOfSale() {
       setReceipt(null)
       setNotice(`PDF invoice gagal dibuat: ${error instanceof Error ? error.message : 'terjadi kesalahan.'}`)
     }
+  }
+
+  function sendServiceUpdate(ticket: ServiceTicket) {
+    const phone = (ticket.customer_phone || '').replace(/\D/g, '')
+    if (!phone) { setNotice(`Nomor WhatsApp tiket ${ticket.ticket_no} belum tersedia.`); return }
+    const trackingUrl = ticket.tracking_token ? `${window.location.origin}/tracking/${ticket.tracking_token}` : ''
+    const message = `Halo ${ticket.customer_name}, status service ${ticket.ticket_no} (${ticket.device}) saat ini: ${ticket.status}.${trackingUrl ? ` Pantau progres: ${trackingUrl}` : ''}`
+    const whatsappPhone = phone.startsWith('0') ? `62${phone.slice(1)}` : phone.startsWith('8') ? `62${phone}` : phone
+    window.open(`https://web.whatsapp.com/send?phone=${whatsappPhone}&text=${encodeURIComponent(message)}`, 'rap-computer-service-update')
   }
 
   function exportReportPdf() {
@@ -798,12 +1083,11 @@ function PointOfSale() {
         if (uploadError) throw uploadError
         metadata.avatar_url = supabase.storage.from('profile-avatars').getPublicUrl(path).data.publicUrl
       }
-      const updates: { data: Record<string, string>; email?: string; password?: string } = { data: metadata }
+      const updates: { data: Record<string, string>; email?: string } = { data: metadata }
       if (profile.email.trim() !== current.user?.email) updates.email = profile.email.trim()
-      if (profile.password) updates.password = profile.password
       const { error } = await supabase.auth.updateUser(updates)
       if (error) throw error
-      setProfile((old) => ({ ...old, password: '', avatarUrl: metadata.avatar_url || old.avatarUrl }))
+      setProfile((old) => ({ ...old, avatarUrl: metadata.avatar_url || old.avatarUrl }))
       setProfileOpen(false)
       setNotice(updates.email ? 'Profil disimpan. Periksa email baru untuk konfirmasi alamat.' : 'Profil berhasil diperbarui.')
     } catch (error) {
@@ -828,6 +1112,7 @@ function PointOfSale() {
     const heading = {
       Overview: ['Ringkasan operasional', 'Pantau aktivitas toko dan buka modul yang dibutuhkan.'],
       Service: ['Tiket service', 'Daftarkan perbaikan dan perbarui progres pengerjaan.'],
+      Chat: ['Chat pelanggan', 'Balas pesan pelanggan dari halaman tracking secara langsung.'],
       Produk: ['Data produk', 'Tambah, ubah, dan hapus katalog produk toko.'],
       Inventori: ['Inventori', 'Pantau jumlah stok dan sesuaikan stok barang.'],
       Pelanggan: ['Pelanggan', 'Daftar pelanggan yang tercatat dari transaksi dan tiket service.'],
@@ -836,36 +1121,41 @@ function PointOfSale() {
       Pengaturan: ['Pengaturan toko', 'Kelola informasi cabang dan profil akun.'],
     }[activeNav] || ['Workspace', 'Kelola operasional toko.']
     return <>
+      {activeNav === 'Inventori' && <section className="manager-panel inventory-audit-panel"><div className="manager-toolbar"><strong>Ambang stok & riwayat perubahan</strong><label className="stock-threshold-field">Peringatan saat stok ≤ <input aria-label="Batas stok menipis" type="number" min="0" value={lowStockThreshold} onChange={(event) => { const value = Math.max(0, Number(event.target.value) || 0); setLowStockThreshold(value); localStorage.setItem('rap-low-stock-threshold', String(value)) }}/></label></div><p>{lowStockProducts} produk perlu dipesan ulang.</p>{lowStockProducts > 0 && <div className="low-stock-list">{products.filter((product) => product.stock <= lowStockThreshold).map((product) => <span key={product.id}>{product.name} <strong>{product.stock} unit</strong></span>)}</div>}{stockMovements.length > 0 && <div className="manager-table-wrap"><table className="manager-table"><thead><tr><th>Produk</th><th>Perubahan</th><th>Alasan</th><th>Referensi</th><th>Waktu</th></tr></thead><tbody>{stockMovements.slice(0, 20).map((movement) => <tr key={movement.id}><td>{movement.product_name}</td><td className={movement.quantity_change < 0 ? 'stock-low' : ''}>{movement.quantity_change > 0 ? '+' : ''}{movement.quantity_change}</td><td>{movement.reason}<small>{movement.actor_name || 'Staf'}</small></td><td>{movement.reference || '—'}</td><td>{new Date(movement.created_at).toLocaleString('id-ID')}</td></tr>)}</tbody></table></div>}</section>}
+      {activeNav === 'Pengaturan' && <section className="manager-panel settings-section"><div><h2>Cadangan data & akses staf</h2><p>Unduh salinan operasional berkala. Untuk menetapkan admin, jalankan migrasi operational_features.sql lalu ubah role akun melalui Supabase SQL Editor.</p></div><button className="outline-button" onClick={exportBackup}><FileSpreadsheet size={15}/> Unduh cadangan JSON</button><small>Role tersedia: admin, kasir, teknisi. Akun baru otomatis berperan sebagai kasir.</small></section>}
       <div className="manager-heading"><div><div className="eyebrow"><Sparkles size={14}/> RAP KOMPUTER</div><h1>{heading[0]}</h1><p>{heading[1]}</p></div>
         {activeNav === 'Invoice' && <button className="checkout-button manager-primary" onClick={() => { setInvoiceVerification(null); setScanMode('invoice') }}><ScanLine size={15}/> Scan QR keaslian invoice</button>}
         {activeNav === 'Service' && <button className="checkout-button manager-primary" onClick={() => { setServiceForm({ customer: '', phone: '', device: '', issue: '', cost: '' }); setServiceOpen(true) }}><Plus size={15}/> Tiket service baru</button>}
         {activeNav === 'Produk' && <button className="checkout-button manager-primary" onClick={() => { setProductForm({ id: '', name: '', specification: '', category: 'Aksesoris', sku: nextProductSku('Aksesoris', products), price: '', stock: '', image_url: '' }); setProductImageFile(null); setProductImagePreview(''); setProductOpen(true) }}><Plus size={15}/> Tambah produk</button>}
       </div>
-      {activeNav === 'Overview' && <><section className="stats-grid manager-stats"><StatCard title="Produk aktif" value={String(products.length)} icon={<Package size={19}/>} tone="violet" detail="Di katalog toko"/><StatCard title="Tiket menunggu" value={String(tickets.filter((ticket) => ticket.status === 'Menunggu').length)} icon={<Wrench size={19}/>} tone="orange" detail="Perlu ditangani"/><StatCard title="Transaksi tercatat" value={String(sales.length)} icon={<ShoppingBag size={19}/>} tone="blue" detail="Riwayat penjualan"/><StatCard title="Stok menipis" value={String(products.filter((product) => product.stock <= 5).length)} icon={<Boxes size={19}/>} tone="pink" detail="Stok 5 atau kurang"/></section><div className="manager-shortcuts">{[['Kasir','Mulai transaksi'],['Service','Kelola tiket service'],['Produk','Kelola katalog'],['Laporan','Lihat penjualan']].map(([label, text]) => <button key={label} className="manager-shortcut" onClick={() => goTo(label)}><strong>{text}</strong><ArrowRight size={16}/></button>)}</div></>}
-      {activeNav === 'Service' && <section className="manager-panel"><div className="manager-toolbar"><strong>{tickets.length} tiket</strong><div className="manager-row-actions"><button className="outline-button" onClick={() => void loadWorkspaceData()}><Activity size={14}/> Muat ulang</button><button className="outline-button danger-button" disabled={!tickets.length} onClick={() => { setClearDataKind('service'); setClearDataStep('review'); setClearDataText('') }}><Trash2 size={14}/> Kosongkan data</button></div></div>{tickets.length ? <div className="manager-table-wrap"><table className="manager-table"><thead><tr><th>No. tiket</th><th>Pelanggan</th><th>Perangkat & keluhan</th><th>Biaya</th><th>Status</th><th>Tanggal</th></tr></thead><tbody>{tickets.map((ticket) => <tr key={ticket.id}><td><strong>{ticket.ticket_no}</strong></td><td>{ticket.customer_name}<small>{ticket.customer_phone || '—'}</small></td><td>{ticket.device}<small>{ticket.issue || 'Keluhan belum dicatat'}</small></td><td>{rupiah(ticket.estimated_cost)}</td><td><select aria-label={`Status ${ticket.ticket_no}`} value={ticket.status} onChange={(event) => void changeTicketStatus(ticket, event.target.value)}>{['Menunggu','Diperiksa','Dikerjakan','Selesai','Dibatalkan'].map((status) => <option key={status}>{status}</option>)}</select></td><td>{new Date(ticket.created_at).toLocaleDateString('id-ID')}</td></tr>)}</tbody></table></div> : <div className="manager-empty"><Wrench size={24}/><strong>Belum ada tiket service</strong><span>Buat tiket baru untuk mencatat perangkat yang masuk.</span></div>}</section>}
+      {activeNav === 'Overview' && <><section className="stats-grid manager-stats"><StatCard title="Produk aktif" value={String(products.length)} icon={<Package size={19}/>} tone="violet" detail="Di katalog toko"/><StatCard title="Tiket menunggu" value={String(tickets.filter((ticket) => ticket.status === 'Menunggu').length)} icon={<Wrench size={19}/>} tone="orange" detail="Perlu ditangani"/><StatCard title="Transaksi tercatat" value={String(sales.length)} icon={<ShoppingBag size={19}/>} tone="blue" detail="Riwayat penjualan"/><StatCard title="Stok menipis" value={String(lowStockProducts)} icon={<Boxes size={19}/>} tone="pink" detail="Stok 5 atau kurang"/></section><div className="manager-shortcuts">{[['Kasir','Mulai transaksi'],['Service','Kelola tiket service'],['Produk','Kelola katalog'],['Laporan','Lihat penjualan']].filter(([label]) => staffRole !== 'teknisi' || label === 'Service').map(([label, text]) => <button key={label} className="manager-shortcut" onClick={() => goTo(label)}><strong>{text}</strong><ArrowRight size={16}/></button>)}</div></>}
+      {activeNav === 'Service' && <section className="manager-panel"><div className="manager-toolbar"><strong>{tickets.length} tiket</strong><div className="manager-row-actions"><button className="outline-button" onClick={() => void loadWorkspaceData()}><Activity size={14}/> Muat ulang</button><button className="outline-button danger-button" disabled={!tickets.length} onClick={() => { setClearDataKind('service'); setClearDataStep('review'); setClearDataText('') }}><Trash2 size={14}/> Kosongkan data</button></div></div>{tickets.length ? <div className="manager-table-wrap"><table className="manager-table"><thead><tr><th>No. tiket</th><th>Pelanggan</th><th>Perangkat & keluhan</th><th>Biaya</th><th>Status</th><th>Tanggal</th><th>Aksi</th></tr></thead><tbody>{tickets.map((ticket) => <tr key={ticket.id}><td><strong>{ticket.ticket_no}</strong></td><td>{ticket.customer_name}<small>{ticket.customer_phone || '—'}</small></td><td>{ticket.device}<small>{ticket.issue || 'Keluhan belum dicatat'}</small></td><td>{rupiah(ticket.estimated_cost)}</td><td><select aria-label={`Status ${ticket.ticket_no}`} value={ticket.status} onChange={(event) => void changeTicketStatus(ticket, event.target.value)}>{['Menunggu','Diperiksa','Dikerjakan','Selesai','Dibatalkan'].map((status) => <option key={status}>{status}</option>)}</select></td><td>{new Date(ticket.created_at).toLocaleDateString('id-ID')}</td><td><details className="row-action-dropdown"><summary><MoreHorizontal size={16}/> Aksi</summary><div className="row-action-menu" onClick={(event) => { if ((event.target as HTMLElement).closest('button, a')) event.currentTarget.closest('details')?.removeAttribute('open') }}>{ticket.tracking_token && <a href={`/tracking/${ticket.tracking_token}`} target="_blank" rel="noreferrer">Lacak tiket</a>}<button onClick={() => sendServiceUpdate(ticket)}><MessageCircle size={14}/> Ingatkan pelanggan</button></div></details></td></tr>)}</tbody></table></div> : <div className="manager-empty"><Wrench size={24}/><strong>Belum ada tiket service</strong><span>Buat tiket baru untuk mencatat perangkat yang masuk.</span></div>}</section>}
+      {activeNav === 'Chat' && <section className="manager-panel admin-chat-layout"><aside className="admin-chat-list"><strong>Percakapan tiket</strong>{[...new Set(serviceChats.map((chat) => chat.ticket_id))].map((ticketId) => { const ticketInfo = tickets.find((item) => item.id === ticketId); const latest = serviceChats.filter((item) => item.ticket_id === ticketId).at(-1)!; return <button key={ticketId} className={selectedChatTicket === ticketId ? 'active' : ''} onClick={() => setSelectedChatTicket(ticketId)}><b>{ticketInfo?.ticket_no || 'Tiket service'}</b><span>{latest.message}</span><small>{latest.sender === 'customer' ? 'Pelanggan' : 'Admin'}</small></button> })}{serviceChats.length === 0 && <p>Belum ada pesan pelanggan.</p>}</aside><div className="admin-chat-thread">{selectedChatTicket ? <><div className="admin-chat-thread-head"><strong>{tickets.find((item) => item.id === selectedChatTicket)?.ticket_no || 'Chat service'}</strong><span>{tickets.find((item) => item.id === selectedChatTicket)?.customer_name}</span></div><div className="admin-chat-messages">{serviceChats.filter((chat) => chat.ticket_id === selectedChatTicket).map((chat) => <article key={chat.id} className={chat.sender}><p>{chat.message}</p><small>{chat.sender === 'customer' ? 'Pelanggan' : 'Admin'} · {new Date(chat.created_at).toLocaleString('id-ID')}</small></article>)}</div><form onSubmit={sendAdminChatMessage}><input value={adminChatText} onChange={(event) => setAdminChatText(event.target.value)} placeholder="Tulis balasan…"/><button className="checkout-button" disabled={!adminChatText.trim()}><MessageCircle size={15}/> Kirim</button></form></> : <div className="manager-empty"><MessageCircle size={24}/><strong>Pilih percakapan</strong><span>Pesan baru dari halaman tracking akan muncul otomatis.</span></div>}</div></section>}
       {activeNav === 'Produk' && <section className="manager-panel"><div className="manager-toolbar"><strong>{products.length} produk</strong><button className="outline-button" onClick={() => void loadProducts()}><Activity size={14}/> Muat ulang</button></div><div className="manager-table-wrap"><table className="manager-table"><thead><tr><th>Nama produk</th><th>Spesifikasi</th><th>SKU</th><th>Kategori</th><th>Harga</th><th>Stok</th><th>Aksi</th></tr></thead><tbody>{products.map((product) => <tr key={product.id}><td><strong>{product.name}</strong></td><td>{product.specification || '—'}</td><td>{product.sku || '—'}</td><td>{product.category}</td><td>{rupiah(product.price)}</td><td>{product.stock}</td><td><div className="manager-row-actions"><button className="outline-button" onClick={() => { setProductForm({ id: product.id, name: product.name, specification: product.specification || '', category: product.category, sku: product.sku, price: String(product.price), stock: String(product.stock), image_url: product.image_url || '' }); setProductImageFile(null); setProductImagePreview(product.image_url || ''); setProductOpen(true) }}>Edit</button><button className="outline-button danger-button" onClick={() => void deleteProduct(product)}>Hapus</button></div></td></tr>)}</tbody></table></div></section>}
-      {activeNav === 'Inventori' && <section className="manager-panel"><div className="manager-toolbar"><strong>{products.length} item inventori</strong><button className="outline-button" onClick={() => void loadProducts()}><Activity size={14}/> Muat ulang</button></div><div className="manager-table-wrap"><table className="manager-table"><thead><tr><th>Produk</th><th>SKU</th><th>Stok saat ini</th><th>Penyesuaian</th></tr></thead><tbody>{products.map((product) => <tr key={product.id}><td><strong>{product.name}</strong><small>{product.category}</small></td><td>{product.sku || '—'}</td><td><span className={product.stock <= 5 ? 'stock-low' : ''}>{product.stock} unit</span></td><td><div className="stock-actions"><button onClick={() => void adjustStock(product, -1)} aria-label={`Kurangi stok ${product.name}`} disabled={product.stock === 0}><Minus size={14}/></button><button onClick={() => void adjustStock(product, 1)} aria-label={`Tambah stok ${product.name}`}><Plus size={14}/> Tambah</button></div></td></tr>)}</tbody></table></div></section>}
+      {activeNav === 'Inventori' && <section className="manager-panel"><div className="manager-toolbar"><strong>{products.length} item inventori</strong><button className="outline-button" onClick={() => void loadProducts()}><Activity size={14}/> Muat ulang</button></div><div className="manager-table-wrap"><table className="manager-table"><thead><tr><th>Produk</th><th>SKU</th><th>Stok saat ini</th><th>Penyesuaian</th></tr></thead><tbody>{products.map((product) => <tr key={product.id}><td><strong>{product.name}</strong><small>{product.category}</small></td><td>{product.sku || '—'}</td><td><span className={product.stock <= lowStockThreshold ? 'stock-low' : ''}>{product.stock} unit</span></td><td><div className="stock-actions"><button onClick={() => void adjustStock(product, -1)} aria-label={`Kurangi stok ${product.name}`} disabled={product.stock === 0}><Minus size={14}/></button><button onClick={() => void adjustStock(product, 1)} aria-label={`Tambah stok ${product.name}`}><Plus size={14}/> Tambah</button></div></td></tr>)}</tbody></table></div></section>}
       {activeNav === 'Pelanggan' && <section className="manager-panel"><div className="manager-toolbar"><strong>{customers.length} pelanggan tercatat</strong><div className="manager-row-actions"><button className="outline-button" onClick={() => void loadWorkspaceData()}><Activity size={14}/> Muat ulang</button><button className="outline-button danger-button" disabled={!customers.length} onClick={() => { setClearDataKind('customers'); setClearDataStep('review'); setClearDataText('') }}><Trash2 size={14}/> Kosongkan data</button></div></div>{customers.length ? <div className="manager-table-wrap"><table className="manager-table"><thead><tr><th>Nama pelanggan</th><th>Kontak</th><th>Sumber data</th></tr></thead><tbody>{customers.map((person, index) => <tr key={`${person.name}-${person.phone}-${index}`}><td><strong>{person.name}</strong></td><td>{person.phone || 'Belum tersedia'}</td><td>{person.source}</td></tr>)}</tbody></table></div> : <div className="manager-empty"><Users size={24}/><strong>Belum ada data pelanggan</strong><span>Nama pelanggan akan muncul setelah ada transaksi atau tiket service.</span></div>}</section>}
-      {activeNav === 'Laporan' && <section className="manager-panel"><div className="manager-toolbar report-toolbar"><strong>{reportSales.length} transaksi · {reportRangeLabel}</strong><div className="report-date-filters"><label>Dari<input type="date" value={reportStartDate} onChange={(event) => { const value = event.target.value; setReportStartDate(value); if (value > reportEndDate) setReportEndDate(value) }}/></label><label>Sampai<input type="date" min={reportStartDate} value={reportEndDate} onChange={(event) => setReportEndDate(event.target.value)}/></label><button className="outline-button" onClick={() => void loadWorkspaceData()}><Activity size={14}/> Muat ulang</button><div className="report-export-menu"><button className="checkout-button report-export-trigger" aria-haspopup="menu" aria-expanded={reportExportOpen} onClick={() => setReportExportOpen((open) => !open)}><FileText size={14}/> Cetak laporan <ChevronDown size={14}/></button>{reportExportOpen && <div className="report-export-dropdown" role="menu"><button role="menuitem" onClick={() => { setReportExportOpen(false); exportReportPdf() }}><FileText size={15}/> PDF</button><button role="menuitem" onClick={() => { setReportExportOpen(false); exportReportExcel() }}><FileSpreadsheet size={15}/> Excel (.xlsx)</button></div>}</div></div></div><div className="report-total"><span>Total penjualan {reportRangeLabel}</span><strong>{rupiah(reportSales.reduce((sum, sale) => sum + sale.total, 0))}</strong></div>{reportSales.length ? <div className="manager-table-wrap"><table className="manager-table"><thead><tr><th>Invoice</th><th>Pelanggan</th><th>Pembayaran</th><th>Status</th><th>Total</th><th>Tanggal</th></tr></thead><tbody>{reportSales.map((sale) => <tr key={sale.id}><td><strong>{sale.invoice_no}</strong></td><td>{sale.customer_name || 'Pelanggan umum'}{sale.customer_phone && <small>{sale.customer_phone}</small>}</td><td>{sale.payment_method}</td><td>{sale.status}</td><td>{rupiah(sale.total)}</td><td>{new Date(sale.created_at).toLocaleString('id-ID')}</td></tr>)}</tbody></table></div> : <div className="manager-empty"><TrendingUp size={24}/><strong>Tidak ada transaksi</strong><span>Belum ada transaksi pada {reportRangeLabel}.</span></div>}</section>}
-      {activeNav === 'Invoice' && <section className="manager-panel"><div className="manager-toolbar invoice-manager-toolbar"><strong>{filteredInvoices.length} invoice {invoiceFilter === 'Semua' ? 'tersimpan' : invoiceFilter.toLowerCase()}</strong><div className="invoice-filter-tabs">{(['Semua', 'Pembelian', 'Service'] as const).map((filter) => <button key={filter} className={invoiceFilter === filter ? 'active' : ''} onClick={() => setInvoiceFilter(filter)}>{filter}</button>)}</div><div className="manager-row-actions"><button className="outline-button" onClick={() => void loadWorkspaceData()}><Activity size={14}/> Muat ulang</button><button className="outline-button danger-button" disabled={!sales.length} onClick={() => { setClearDataKind('invoices'); setClearDataStep('review'); setClearDataText('') }}><Trash2 size={14}/> Kosongkan data</button></div></div>{filteredInvoices.length ? <div className="manager-table-wrap"><table className="manager-table"><thead><tr><th>No. invoice</th><th>Jenis</th><th>Pelanggan</th><th>Pembayaran</th><th>Total</th><th>Tanggal</th><th>Status cetak</th><th>Aksi</th></tr></thead><tbody>{filteredInvoices.map((sale) => <tr key={sale.id}><td><strong>{sale.invoice_no}</strong></td><td><span className={`invoice-kind-tag ${isServiceInvoice(sale) ? 'service' : 'purchase'}`}>{isServiceInvoice(sale) ? 'Service' : 'Pembelian'}</span></td><td>{sale.customer_name || 'Pelanggan umum'}{sale.customer_phone && <small>{sale.customer_phone}</small>}</td><td>{sale.payment_method}</td><td>{rupiah(sale.total)}</td><td>{new Date(sale.created_at).toLocaleString('id-ID')}</td><td>{sale.receipt_printed_at ? 'Sudah dicetak' : 'Belum dicetak'}</td><td><div className="manager-row-actions"><button className="outline-button" onClick={() => sendInvoiceWhatsApp(sale)}><MessageCircle size={13}/> Kirim WA</button><button className="outline-button" onClick={() => printExistingInvoice(sale)}>Cetak ulang</button><button className="outline-button" onClick={() => setInvoiceEdit({ sale: { ...sale }, items: [...(saleItems[sale.id] || [])] })}>Edit</button><button className="outline-button danger-button" onClick={() => { setInvoiceToDelete(sale); setDeleteInvoiceStep('review'); setDeleteInvoiceText('') }}><Trash2 size={13}/> Hapus</button></div></td></tr>)}</tbody></table></div> : <div className="manager-empty"><ReceiptText size={24}/><strong>{savedInvoices.length ? 'Tidak ada invoice pada kategori ini' : 'Belum ada invoice'}</strong><span>{savedInvoices.length ? 'Pilih kategori lain untuk melihat invoice.' : 'Invoice akan muncul setelah disimpan dari kasir.'}</span></div>}</section>}
-      {activeNav === 'Pengaturan' && <section className="manager-panel settings-panel"><div className="settings-section"><div><h2>Informasi toko</h2><p>Nama toko dan cabang yang ditampilkan di aplikasi.</p></div><label>Nama toko<input value={storeName} onChange={(event) => setStoreName(event.target.value)}/></label><label>Cabang<input value={storeBranch} onChange={(event) => setStoreBranch(event.target.value)}/></label><button className="checkout-button manager-primary" onClick={() => { localStorage.setItem('rap-store-settings', JSON.stringify({ storeName, storeBranch })); setNotice('Informasi toko berhasil disimpan di perangkat ini.') }}>Simpan pengaturan toko</button></div><div className="settings-section"><div><h2>Akun pengguna</h2><p>{profile.name} · {profile.email || 'Mode demo'}</p></div><button className="outline-button" onClick={() => setProfileOpen(true)}><UserRound size={15}/> Edit profil akun</button></div></section>}
+      {activeNav === 'Laporan' && <section className="manager-panel"><div className="manager-toolbar report-toolbar"><strong>{reportSales.length} transaksi · {reportRangeLabel}</strong><div className="report-date-filters"><label>Dari<input type="date" value={reportStartDate} onChange={(event) => { const value = event.target.value; setReportStartDate(value); if (value > reportEndDate) setReportEndDate(value) }}/></label><label>Sampai<input type="date" min={reportStartDate} value={reportEndDate} onChange={(event) => setReportEndDate(event.target.value)}/></label><button className="outline-button" onClick={() => void loadWorkspaceData()}><Activity size={14}/> Muat ulang</button><button className="outline-button" onClick={exportCsv}><FileSpreadsheet size={14}/> CSV</button><div className="report-export-menu"><button className="checkout-button report-export-trigger" aria-haspopup="menu" aria-expanded={reportExportOpen} onClick={() => setReportExportOpen((open) => !open)}><FileText size={14}/> Cetak laporan <ChevronDown size={14}/></button>{reportExportOpen && <div className="report-export-dropdown" role="menu"><button role="menuitem" onClick={() => { setReportExportOpen(false); exportReportPdf() }}><FileText size={15}/> PDF</button><button role="menuitem" onClick={() => { setReportExportOpen(false); exportReportExcel() }}><FileSpreadsheet size={15}/> Excel (.xlsx)</button></div>}</div></div></div><div className="report-total"><span>Total penjualan {reportRangeLabel}</span><strong>{rupiah(reportSales.reduce((sum, sale) => sum + sale.total, 0))}</strong></div>{reportSales.length ? <div className="manager-table-wrap"><table className="manager-table"><thead><tr><th>Invoice</th><th>Pelanggan</th><th>Pembayaran</th><th>Status</th><th>Total</th><th>Tanggal</th></tr></thead><tbody>{reportSales.map((sale) => <tr key={sale.id}><td><strong>{sale.invoice_no}</strong></td><td>{sale.customer_name || 'Pelanggan umum'}{sale.customer_phone && <small>{sale.customer_phone}</small>}</td><td>{sale.payment_method}</td><td>{sale.status}</td><td>{rupiah(sale.total)}</td><td>{new Date(sale.created_at).toLocaleString('id-ID')}</td></tr>)}</tbody></table></div> : <div className="manager-empty"><TrendingUp size={24}/><strong>Tidak ada transaksi</strong><span>Belum ada transaksi pada {reportRangeLabel}.</span></div>}</section>}
+      {activeNav === 'Invoice' && <section className="manager-panel"><div className="manager-toolbar invoice-manager-toolbar"><strong>{filteredInvoices.length} invoice {invoiceFilter === 'Semua' ? 'tersimpan' : invoiceFilter.toLowerCase()}</strong><div className="invoice-filter-tabs">{(['Semua', 'Pembelian', 'Service'] as const).map((filter) => <button key={filter} className={invoiceFilter === filter ? 'active' : ''} onClick={() => setInvoiceFilter(filter)}>{filter}</button>)}</div><div className="manager-row-actions"><button className="outline-button" onClick={() => void loadWorkspaceData()}><Activity size={14}/> Muat ulang</button><button className="outline-button danger-button" disabled={!sales.length} onClick={() => { setClearDataKind('invoices'); setClearDataStep('review'); setClearDataText('') }}><Trash2 size={14}/> Kosongkan data</button></div></div>{filteredInvoices.length ? <div className="manager-table-wrap"><table className="manager-table"><thead><tr><th>No. invoice</th><th>Jenis</th><th>Pelanggan</th><th>Pembayaran</th><th>Total</th><th>Tanggal</th><th>Status cetak</th><th>Aksi</th></tr></thead><tbody>{filteredInvoices.map((sale) => <tr key={sale.id}><td><strong>{sale.invoice_no}</strong></td><td><span className={`invoice-kind-tag ${isServiceInvoice(sale) ? 'service' : 'purchase'}`}>{isServiceInvoice(sale) ? 'Service' : 'Pembelian'}</span></td><td>{sale.customer_name || 'Pelanggan umum'}{sale.customer_phone && <small>{sale.customer_phone}</small>}</td><td>{sale.payment_method}</td><td>{rupiah(sale.total)}</td><td>{new Date(sale.created_at).toLocaleString('id-ID')}</td><td>{isReturnedStatus(sale.status) ? <span className="invoice-return-invalid-badge">TIDAK VALID · RETUR BARANG</span> : sale.receipt_printed_at ? 'Sudah dicetak' : 'Belum dicetak'}</td><td><details className="row-action-dropdown"><summary><MoreHorizontal size={16}/> Aksi</summary><div className="row-action-menu" onClick={(event) => { if ((event.target as HTMLElement).closest('button, a')) event.currentTarget.closest('details')?.removeAttribute('open') }}><button onClick={() => sendInvoiceWhatsApp(sale)}><MessageCircle size={14}/> Kirim WA</button>{saleItems[sale.id]?.find((item) => item.product_id) && <button onClick={() => { const firstItem = saleItems[sale.id].find((item) => item.product_id)!; setReturnDraft({ saleId: sale.id, item: firstItem, quantity: 1, reason: "" }); setReturnQuantity(1) }}><RotateCcw size={14}/> Retur barang</button>}<button onClick={() => printExistingInvoice(sale)}><FileText size={14}/> Cetak ulang</button><button onClick={() => setInvoiceEdit({ sale: { ...sale }, items: [...(saleItems[sale.id] || [])] })}><FileText size={14}/> Edit invoice</button><button className="danger" onClick={() => { setInvoiceToDelete(sale); setDeleteInvoiceStep('review'); setDeleteInvoiceText('') }}><Trash2 size={14}/> Hapus</button></div></details></td></tr>)}</tbody></table></div> : <div className="manager-empty"><ReceiptText size={24}/><strong>{savedInvoices.length ? 'Tidak ada invoice pada kategori ini' : 'Belum ada invoice'}</strong><span>{savedInvoices.length ? 'Pilih kategori lain untuk melihat invoice.' : 'Invoice akan muncul setelah disimpan dari kasir.'}</span></div>}</section>}
+      {activeNav === 'Pengaturan' && <section className="manager-panel settings-panel"><div className="settings-section"><div><h2>Informasi toko & layanan pelanggan</h2><p>Detail ini tampil pada halaman tracking publik. Nama cabang dan nomor WhatsApp dapat diubah akun admin; status online mengikuti akun staf terdaftar yang sedang login.</p></div><label>Nama toko<input value={storeName} onChange={(event) => setStoreName(event.target.value)}/></label><label>Service center / cabang<input value={storeBranch} onChange={(event) => setStoreBranch(event.target.value)}/></label><label>Nomor WhatsApp admin<input type="tel" value={whatsappNumber} onChange={(event) => setWhatsappNumber(event.target.value)} placeholder="08xxxxxxxxxx"/></label><label className="admin-online-setting">Status layanan<span><b>Otomatis mengikuti akun staf terdaftar yang sedang login</b></span></label><button className="checkout-button manager-primary" onClick={() => void savePublicStoreSettings()}>Simpan pengaturan publik</button></div><div className="settings-section"><div><h2>Akun pengguna</h2><p>{profile.name} · {profile.email || 'Mode demo'}</p></div><button className="outline-button" onClick={() => setProfileOpen(true)}><UserRound size={15}/> Edit profil akun</button></div></section>}
     </>
   }
 
   return (
     <main className="app-shell">
+      {returnDraft && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setReturnDraft(null) }}><form className="service-modal" onSubmit={processReturn}><div className="modal-heading"><div className="service-modal-icon"><ArrowDownRight size={19}/></div><div><h2>Retur barang</h2><p>{sales.find((sale) => sale.id === returnDraft.saleId)?.invoice_no}</p></div><button type="button" onClick={() => setReturnDraft(null)} aria-label="Tutup"><X size={18}/></button></div><div className="form-grid"><label className="form-wide">Barang<select value={returnDraft.item.id} onChange={(event) => { const item = saleItems[returnDraft.saleId]?.find((line) => line.id === event.target.value); if (item) { setReturnDraft((draft) => draft ? { ...draft, item } : draft); setReturnQuantity(1) } }}>{(saleItems[returnDraft.saleId] || []).filter((item) => item.product_id).map((item) => <option key={item.id} value={item.id}>{item.product_name} · {item.quantity} terjual</option>)}</select></label><label>Jumlah<input required type="number" min="1" max={returnDraft.item.quantity} value={returnQuantity} onChange={(event) => setReturnQuantity(Math.min(returnDraft.item.quantity, Math.max(1, Number(event.target.value) || 1)))}/></label><label className="form-wide">Alasan retur<textarea value={returnReason} onChange={(event) => setReturnReason(event.target.value)} rows={2} placeholder="Alasan pengembalian"/></label></div><div className="report-total"><span>Estimasi pengembalian dana</span><strong>{rupiah(returnDraft.item.unit_price * returnQuantity)}</strong></div><div className="modal-actions"><button type="button" className="outline-button" onClick={() => setReturnDraft(null)}>Batal</button><button type="submit" className="checkout-button">Catat retur</button></div></form></div>}
+      {productDetails && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setProductDetails(null) }}><section className="product-detail-modal"><div className="modal-heading"><div className="service-modal-icon"><Package size={19}/></div><div><h2>Rincian produk</h2><p>{productDetails.category} · {productDetails.sku || 'Tanpa SKU'}</p></div><button type="button" onClick={() => setProductDetails(null)} aria-label="Tutup"><X size={18}/></button></div><div className={`product-detail-art product-art ${productDetails.color}`}>{productDetails.image_url ? <img className="product-photo" src={productDetails.image_url} alt={productDetails.name}/> : <span>{productDetails.icon}</span>}</div><h3>{productDetails.name}</h3><p className="product-detail-specification">{productDetails.specification || 'Tidak ada spesifikasi tambahan.'}</p><div className="product-detail-meta"><span>Stok<strong>{productDetails.stock} unit</strong></span><span>Harga<strong>{rupiah(productDetails.price)}</strong></span></div><button type="button" className="checkout-button" onClick={() => { addToCart(productDetails); setProductDetails(null) }}><span><Plus size={16}/> Tambah ke invoice</span><strong>{rupiah(productDetails.price)}</strong></button></section></div>}
       <aside className={`sidebar ${mobileNavOpen ? 'mobile-open' : ''}`}>
         <a className="brand" href="#"><img className="brand-logo-image" src="/assets/rap-sidebar-logo.png" alt="RAP Komputer" /></a>
         <div className="store-switch"><div className="store-icon">R</div><div className="store-label"><strong>{storeName}</strong><small>{storeBranch}</small></div><ChevronDown size={16} /></div>
         <div className="nav-label">MENU UTAMA</div>
-        <nav className="main-nav">{navItems.map(({ label, icon: Icon, badge }) => { const pending = label === 'Service' ? tickets.filter((ticket) => ticket.status === 'Menunggu').length : 0; const count = label === 'Service' ? pending : badge; return <button key={label} className={`nav-link ${activeNav === label ? 'active' : ''}`} onClick={() => goTo(label)}><Icon size={18} /><span>{label}</span>{count ? <em>{count}</em> : null}</button> })}</nav>
+        <nav className="main-nav">{navItems.filter(({ label }) => staffRole !== 'teknisi' || ['Overview', 'Service', 'Chat'].includes(label)).map(({ label, icon: Icon, badge }) => { const pending = label === 'Service' ? tickets.filter((ticket) => ticket.status === 'Menunggu').length : 0; const unread = label === 'Chat' ? new Set(serviceChats.filter((chat) => chat.sender === 'customer' && !chat.read_at).map((chat) => chat.ticket_id)).size : 0; const count = label === 'Service' ? pending : label === 'Chat' ? unread : badge; return <button key={label} className={`nav-link ${activeNav === label ? 'active' : ''}`} onClick={() => goTo(label)}><Icon size={18} /><span>{label}</span>{count ? <em>{count}</em> : null}</button> })}</nav>
         <div className="nav-label tools-label">PREFERENSI</div>
         <nav className="main-nav"><button className="nav-link" onClick={() => goTo('Laporan')}><Activity size={18} /><span>Laporan</span></button><button className="nav-link" onClick={() => goTo('Pengaturan')}><Settings2 size={18} /><span>Pengaturan</span></button></nav>
         <div className="sidebar-bottom"><div className="help-card"><div className="help-icon"><CircleHelp size={17} /></div><strong>Butuh bantuan?</strong><p>Tim kami siap membantu operasional toko.</p><button onClick={() => setNotice('Hubungi tim RAP Komputer melalui WhatsApp.')}>Hubungi support <ArrowRight size={14} /></button></div></div>
       </aside>
 
       <section className="workspace">
-        <header className="topbar"><button className="icon-button mobile-menu" aria-label="Buka menu" onClick={() => setMobileNavOpen((open) => !open)}><Menu size={20} /></button><div className="breadcrumb">Workspace <ChevronRight size={14} /><span>{activeNav}</span></div><div className="top-actions"><div className="top-status-group"><div className="live-pill"><span /> Toko buka</div><button className="icon-button notification" aria-label="Notifikasi"><Bell size={18} /><i /></button></div><div className="top-profile-column"><div className="profile"><button className="profile-edit-trigger" onClick={() => setProfileOpen(true)} title="Edit profil">{profile.avatarUrl ? <img src={profile.avatarUrl} alt=""/> : (profile.name.split(/\s+/).map((part) => part[0]).join('').slice(0, 2).toUpperCase() || 'U')}</button><button className="profile-identity" onClick={() => setProfileOpen(true)}><strong>{profile.name}</strong><small>{profile.email || 'Mode demo'}</small></button>{isSupabaseConfigured ? <button className="icon-button logout-profile-button" aria-label="Keluar" title="Keluar" onClick={async () => { await supabase?.auth.signOut(); void navigate({ to: '/login' }) }}><img className="logout-image" src="/assets/logout-icon.webp" alt=""/></button> : <MoreHorizontal size={19} />}</div><div className="date-chip"><Clock3 size={16} /><span>{currentDate}</span></div></div></div></header>
+        <header className="topbar"><button className="icon-button mobile-menu" aria-label="Buka menu" onClick={() => setMobileNavOpen((open) => !open)}><Menu size={20} /></button><div className="breadcrumb">Workspace <ChevronRight size={14} /><span>{activeNav}</span></div><div className="top-actions"><div className="top-status-group"><div className="live-pill"><span /> Toko buka</div><button className="icon-button notification" aria-label="Notifikasi"><Bell size={18} /><i /></button></div><div className="top-profile-column"><div className="profile"><button className="profile-edit-trigger" aria-label="Menu akun" title="Menu akun" onClick={() => setAccountMenuOpen((open) => !open)}>{profile.avatarUrl ? <img src={profile.avatarUrl} alt=""/> : (profile.name.split(/\s+/).map((part) => part[0]).join('').slice(0, 2).toUpperCase() || 'U')}</button><div className="profile-identity"><strong>{profile.name}</strong><small>{profile.email || 'Mode demo'}</small></div></div><div className="date-chip"><Clock3 size={16} /><span>{currentDate}</span></div></div></div></header>
         <div className="page-content">
           {activeNav === 'Kasir' ? <>
           <div className="welcome-row"><div><div className="eyebrow"><Sparkles size={14} /> HARI YANG PRODUKTIF</div><h1>Selamat {timeGreeting}, {firstName} <span>✦</span></h1><p>Ini ringkasan aktivitas tokomu hari ini. Semangat melayani! 👋</p></div><button className="outline-button" onClick={() => setNotice('Laporan harian siap diunduh setelah data tersambung.')}><TrendingUp size={16} /> Lihat laporan <ArrowRight size={15} /></button></div>
@@ -874,24 +1164,26 @@ function PointOfSale() {
 
           <div className="pos-heading"><div><div className="eyebrow small-eyebrow">TRANSAKSI BARU</div><h2>Kasir penjualan</h2><p>Pilih produk untuk memulai transaksi.</p></div><div className="pos-shortcuts"><span><kbd>Ctrl</kbd> + <kbd>K</kbd> Cari produk</span><button className="outline-button filter-button" onClick={() => setServiceOpen(true)}><Wrench size={15}/> Tiket service</button><button className="outline-button filter-button" onClick={() => setCategory('Semua')}><SlidersHorizontal size={16} /> Filter</button></div></div>
 
-          <div className="pos-layout"><section className="catalog-panel"><div className="catalog-toolbar"><div className="search-box"><Search size={17}/><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Cari nama produk atau SKU..."/><kbd>/</kbd></div><button className="scan-button" onClick={() => { setInvoiceVerification(null); setScanMode('invoice') }}><ScanLine size={16}/> Scan QR invoice</button></div><div className="category-row">{categories.map((item) => <button key={item} className={category === item ? 'selected' : ''} onClick={() => setCategory(item)}>{item}</button>)}<button className="category-next" onClick={() => setCategory('Storage')}><ChevronRight size={16}/></button></div><div className="catalog-meta"><span><strong>{filtered.length}</strong> produk tersedia</span><button onClick={() => setNotice('Urutan produk: paling sering terjual')}><SlidersHorizontal size={14}/> Terpopuler <ChevronDown size={14}/></button></div><div className="product-grid">{filtered.map((product) => <button className="product-card" key={product.id} onClick={() => addToCart(product)}><div className={`product-art ${product.color}`}>{product.image_url ? <img className="product-photo" src={product.image_url} alt={product.name}/> : <span>{product.icon}</span>}<small>{product.stock} stok</small><span className="add-product"><Plus size={16}/></span></div><div className="product-info"><small>{product.category} <span>·</span> {product.sku}</small><strong>{product.name}</strong><b>{rupiah(product.price)}</b></div></button>)}</div><div className="catalog-footer"><span>Menampilkan <strong>{filtered.length ? 1 : 0}–{filtered.length}</strong> dari <strong>{products.length}</strong> produk</span><div><button disabled><ChevronLeft size={15}/></button><button className="page-number">1</button><button><ChevronRight size={15}/></button></div></div></section>
+          <div className="pos-layout"><section className="catalog-panel"><div className="catalog-toolbar"><div className="search-box"><Search size={17}/><input value={query} onChange={(e) => { setQuery(e.target.value); setProductPage(1) }} placeholder="Cari nama produk atau SKU..."/><kbd>/</kbd></div><button className="scan-button" onClick={() => { setInvoiceVerification(null); setScanMode('invoice') }}><ScanLine size={16}/> Scan QR invoice</button></div><div className="category-row">{categories.map((item) => <button key={item} className={category === item ? 'selected' : ''} onClick={() => { setCategory(item); setProductPage(1) }}>{item}</button>)}<button className="category-next" onClick={() => { setCategory('Storage'); setProductPage(1) }}><ChevronRight size={16}/></button></div><div className="catalog-meta"><span><strong>{filtered.length}</strong> produk tersedia</span><button onClick={() => setNotice('Urutan produk: paling sering terjual')}><SlidersHorizontal size={14}/> Terpopuler <ChevronDown size={14}/></button></div><div className="product-grid">{visibleProducts.map((product) => <article className="product-card" key={product.id}><button type="button" className="product-image-button" onClick={() => setProductDetails(product)} aria-label={`Lihat rincian ${product.name}`}><div className={`product-art ${product.color}`}>{product.image_url ? <img className="product-photo" src={product.image_url} alt={product.name}/> : <span>{product.icon}</span>}<small>{product.stock} stok</small></div></button><div className="product-info"><small>{product.category} <span>·</span> {product.sku}</small><strong>{product.name}</strong><b>{rupiah(product.price)}</b><button type="button" className="add-product-action" onClick={() => addToCart(product)}><Plus size={13}/> Tambah</button></div></article>)}</div><div className="catalog-footer"><span>Menampilkan <strong>{filtered.length ? (productPage - 1) * productsPerPage + 1 : 0}–{Math.min(productPage * productsPerPage, filtered.length)}</strong> dari <strong>{filtered.length}</strong> produk</span><div><button aria-label="Halaman sebelumnya" disabled={productPage <= 1} onClick={() => setProductPage((page) => Math.max(1, page - 1))}><ChevronLeft size={15}/></button>{Array.from({ length: totalProductPages }, (_, index) => index + 1).map((page) => <button key={page} className={`page-number ${productPage === page ? 'current' : ''}`} onClick={() => setProductPage(page)}>{page}</button>)}<button aria-label="Halaman berikutnya" disabled={productPage >= totalProductPages} onClick={() => setProductPage((page) => Math.min(totalProductPages, page + 1))}><ChevronRight size={15}/></button></div></div></section>
 
-            <aside className={`cart-panel ${mobileCart ? 'mobile-visible' : ''}`}><div className="cart-head"><div><h3>Invoice <span>{totalQty}</span></h3><p>Rincian tagihan pelanggan</p></div><button className="clear-cart" onClick={() => { setCart([]); setSelectedServiceTicketId(null); setCustomerOption('general'); setCustomer('Pelanggan umum'); setCustomerPhone(''); setWalkInName('') }} disabled={!cart.length}><Trash2 size={15}/> Hapus</button><button className="close-cart" onClick={() => setMobileCart(false)}><X size={18}/></button></div><label className="field-label">PELANGGAN / TIKET SERVICE SELESAI</label><div className="customer-select"><span className="customer-icon"><UserRound size={16}/></span><select aria-label="Pilih pelanggan atau tiket service selesai" value={customerOption} onChange={(event) => { const value = event.target.value; if (value.startsWith('service:')) { const ticketId = value.slice(8); const ticket = availableServiceTickets.find((item) => item.id === ticketId); if (!ticket) return; setSelectedServiceTicketId(ticket.id); setCustomerOption(value); setCustomer(ticket.customer_name); setCustomerPhone(ticket.customer_phone || ''); setWalkInName(''); const serviceLine: CartLine = { id: `service:${ticket.id}`, name: `Service ${ticket.device}`, category: 'Service', sku: ticket.ticket_no, price: ticket.estimated_cost, stock: 999, icon: '🔧', color: 'blue', quantity: 1 }; setCart((items) => items.some((item) => item.id === serviceLine.id) ? items : [...items, serviceLine]) } else { setSelectedServiceTicketId(null); setCustomerOption(value); setWalkInName(''); if (value === 'general') { setCustomer('Pelanggan umum'); setCustomerPhone('') } else { const selected = customers.find((person) => `customer:${person.name}` === value); setCustomer(value.slice(9)); setCustomerPhone(selected?.phone || '') } } }}><option value="general">Pelanggan umum</option>{availableServiceTickets.length > 0 && <optgroup label="Tiket service selesai belum dicetak">{availableServiceTickets.map((ticket) => <option key={ticket.id} value={`service:${ticket.id}`}>{ticket.ticket_no} · {ticket.customer_name} · {ticket.device} · {rupiah(ticket.estimated_cost)}</option>)}</optgroup>}</select><ChevronDown size={16}/></div>{customerOption === 'general' && <div className="walk-in-fields"><label>Nama pembeli<input maxLength={120} value={walkInName} onChange={(event) => setWalkInName(event.target.value)} placeholder="Nama pelanggan (opsional)"/></label><label>Nomor HP<input type="tel" maxLength={30} value={customerPhone} onChange={(event) => setCustomerPhone(event.target.value)} placeholder="08xxxxxxxxxx"/></label></div>}<div className="cart-items">{cart.length ? cart.map((line) => <div className="cart-item" key={line.id}><div className={`mini-product ${line.color}`}>{line.icon}</div><div className="cart-item-info"><strong>{line.name}</strong><small>{rupiah(line.price)}</small><div className="quantity-control"><button onClick={() => adjust(line.id, -1)}><Minus size={12}/></button><span>{line.quantity}</span><button onClick={() => adjust(line.id, 1)}><Plus size={12}/></button></div></div><b className="line-total">{rupiah(line.price * line.quantity)}</b></div>) : <div className="empty-cart"><div><ShoppingCart size={22}/></div><strong>Invoice masih kosong</strong><span>Pilih produk atau tiket service selesai</span></div>}</div><button className="discount-button" onClick={() => setNotice('Diskon akan tersedia setelah memilih pelanggan.')}><Tag size={15}/> Tambahkan diskon <Plus size={15}/></button><div className="cart-summary"><div><span>Subtotal <small>({totalQty} item)</small></span><b>{rupiah(subtotal)}</b></div><div><span>Diskon</span><b>—</b></div><div className="total-row"><strong>Total pembayaran</strong><strong>{rupiah(subtotal)}</strong></div></div><label className="field-label payment-label">METODE PEMBAYARAN</label><div className="payment-options">{['Tunai', 'QRIS', 'Transfer'].map((method) => <button key={method} className={payment === method ? 'chosen' : ''} onClick={() => setPayment(method)}>{method === 'Tunai' ? <Wallet size={16}/> : <CreditCard size={16}/>} {method}</button>)}</div><button className="checkout-button" disabled={!cart.length} onClick={completeSale}><span><CreditCard size={17}/> Simpan & cetak invoice</span><span>{rupiah(subtotal)} <ArrowRight size={16}/></span></button><div className="secure-note"><Check size={13}/> Invoice tersimpan di menu Invoice</div></aside>
+            <aside className={`cart-panel ${mobileCart ? 'mobile-visible' : ''}`}><div className="cart-head"><div><h3>Invoice <span>{totalQty}</span></h3><p>Rincian tagihan pelanggan</p></div><button className="clear-cart" onClick={() => { setCart([]); setSelectedServiceTicketId(null); setCustomerOption('general'); setCustomer('Pelanggan umum'); setCustomerPhone(''); setWalkInName('') }} disabled={!cart.length}><Trash2 size={15}/> Hapus</button><button className="close-cart" onClick={() => setMobileCart(false)}><X size={18}/></button></div><label className="field-label">PELANGGAN / TIKET SERVICE SELESAI</label><div className="customer-select"><span className="customer-icon"><UserRound size={16}/></span><select aria-label="Pilih pelanggan atau tiket service selesai" value={customerOption} onChange={(event) => { const value = event.target.value; if (value.startsWith('service:')) { const ticketId = value.slice(8); const ticket = availableServiceTickets.find((item) => item.id === ticketId); if (!ticket) return; setSelectedServiceTicketId(ticket.id); setCustomerOption(value); setCustomer(ticket.customer_name); setCustomerPhone(ticket.customer_phone || ''); setWalkInName(''); const serviceLine: CartLine = { id: `service:${ticket.id}`, name: `Service ${ticket.device}`, category: 'Service', sku: ticket.ticket_no, price: ticket.estimated_cost, stock: 999, icon: '🔧', color: 'blue', quantity: 1 }; setCart((items) => items.some((item) => item.id === serviceLine.id) ? items : [...items, serviceLine]) } else { setSelectedServiceTicketId(null); setCustomerOption(value); setWalkInName(''); if (value === 'general') { setCustomer('Pelanggan umum'); setCustomerPhone('') } else { const selected = customers.find((person) => `customer:${person.name}` === value); setCustomer(value.slice(9)); setCustomerPhone(selected?.phone || '') } } }}><option value="general">Pelanggan umum</option>{availableServiceTickets.length > 0 && <optgroup label="Tiket service selesai belum dicetak">{availableServiceTickets.map((ticket) => <option key={ticket.id} value={`service:${ticket.id}`}>{ticket.ticket_no} · {ticket.customer_name} · {ticket.device} · {rupiah(ticket.estimated_cost)}</option>)}</optgroup>}</select><ChevronDown size={16}/></div>{customerOption === 'general' && <div className="walk-in-fields"><label>Nama pembeli<input maxLength={120} value={walkInName} onChange={(event) => setWalkInName(event.target.value)} placeholder="Nama pelanggan (opsional)"/></label><label>Nomor HP<input type="tel" maxLength={30} value={customerPhone} onChange={(event) => setCustomerPhone(event.target.value)} placeholder="08xxxxxxxxxx"/></label></div>}<div className="cart-items">{cart.length ? cart.map((line) => <div className="cart-item" key={line.id}><div className={`mini-product ${line.color}`}>{line.icon}</div><div className="cart-item-info"><strong>{line.name}</strong><small>{rupiah(line.price)}</small><div className="quantity-control"><button onClick={() => adjust(line.id, -1)}><Minus size={12}/></button><span>{line.quantity}</span><button onClick={() => adjust(line.id, 1)}><Plus size={12}/></button></div></div><b className="line-total">{rupiah(line.price * line.quantity)}</b></div>) : <div className="empty-cart"><div><ShoppingCart size={22}/></div><strong>Invoice masih kosong</strong><span>Pilih produk atau tiket service selesai</span></div>}</div><label className="discount-entry"><Tag size={15}/> Diskon transaksi (Rp)<input type="number" min="0" max={subtotal} value={discount} onChange={(event) => setDiscount(Math.min(subtotal, Math.max(0, Number(event.target.value) || 0)))}/></label><div className="cart-summary"><div><span>Subtotal <small>({totalQty} item)</small></span><b>{rupiah(subtotal)}</b></div><div><span>Diskon</span><b>{rupiah(appliedDiscount)}</b></div><div className="total-row"><strong>Total pembayaran</strong><strong>{rupiah(payableTotal)}</strong></div></div><label className="field-label payment-label">METODE PEMBAYARAN</label><div className="payment-options">{['Tunai', 'QRIS', 'Transfer'].map((method) => <button key={method} className={payment === method ? 'chosen' : ''} onClick={() => setPayment(method)}>{method === 'Tunai' ? <Wallet size={16}/> : <CreditCard size={16}/>} {method}</button>)}</div><button className="checkout-button" disabled={!cart.length} onClick={completeSale}><span><CreditCard size={17}/> Simpan & cetak invoice</span><span>{rupiah(payableTotal)} <ArrowRight size={16}/></span></button><div className="secure-note"><Check size={13}/> Invoice tersimpan di menu Invoice</div></aside>
           </div>
           <footer className="page-footer"><span>Â© 2025 RAP Komputer. Dibuat untuk operasional yang lebih mudah.</span><span><span className="connection-dot"/> {isSupabaseConfigured ? 'Supabase terhubung' : 'Mode demo'} <span className="footer-sep">·</span> v1.0.0</span></footer>
           </> : renderManagementPage()}
         </div>
       </section>
       <button className="mobile-cart-fab" onClick={() => setMobileCart(true)}><ShoppingCart size={18}/> Keranjang <span>{totalQty}</span></button>
-      {serviceOpen && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setServiceOpen(false) }}><form className="service-modal" onSubmit={createServiceTicket}><div className="modal-heading"><div className="service-modal-icon"><Wrench size={19}/></div><div><h2>Daftarkan service</h2><p>Buat tiket perbaikan perangkat pelanggan.</p></div><button type="button" onClick={() => setServiceOpen(false)} aria-label="Tutup"><X size={18}/></button></div><div className="form-grid"><label>Nama pelanggan<input required value={serviceForm.customer} onChange={e => setServiceForm({...serviceForm, customer: e.target.value})} placeholder="Nama lengkap"/></label><label>Nomor WhatsApp<input value={serviceForm.phone} onChange={e => setServiceForm({...serviceForm, phone: e.target.value})} placeholder="08xxxxxxxxxx"/></label><label className="form-wide">Perangkat<input required value={serviceForm.device} onChange={e => setServiceForm({...serviceForm, device: e.target.value})} placeholder="Contoh: ASUS VivoBook 14"/></label><label className="form-wide">Keluhan<textarea value={serviceForm.issue} onChange={e => setServiceForm({...serviceForm, issue: e.target.value})} placeholder="Ceritakan kendala perangkat..." rows={3}/></label><label className="form-wide">Estimasi biaya<input type="number" min="0" value={serviceForm.cost} onChange={e => setServiceForm({...serviceForm, cost: e.target.value})} placeholder="0"/></label></div><div className="modal-actions"><button type="button" className="outline-button" onClick={() => setServiceOpen(false)}>Batal</button><button type="submit" className="checkout-button"><Wrench size={15}/> Buat tiket service</button></div></form></div>}
+      {newServiceTicket && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setNewServiceTicket(null) }}><section className="ticket-created-modal"><button className="ticket-created-close" onClick={() => setNewServiceTicket(null)} aria-label="Tutup"><X size={18}/></button><div className="ticket-created-badge"><Check size={16}/> TIKET BERHASIL DIBUAT</div><h2>Simpan nomor antrean Anda</h2><p>Scan kode ini untuk membuka status perbaikan kapan saja.</p><div className="ticket-qr-frame">{newServiceQr ? <img src={newServiceQr} alt={`QR tracking tiket ${newServiceTicket.ticket_no}`}/> : <div className="ticket-qr-loading">Membuat QR…</div>}</div><strong className="ticket-created-number">{newServiceTicket.ticket_no}</strong><span className="ticket-created-caption">NOMOR TIKET / NOMOR ANTREAN</span><div className="ticket-created-queue"><span>Posisi antrean saat ini</span><strong>{tickets.filter((ticket) => ticket.id !== newServiceTicket.id && !['Selesai','Dibatalkan'].includes(ticket.status) && new Date(ticket.created_at) < new Date(newServiceTicket.created_at)).length + 1}</strong></div><div className="ticket-created-actions"><button type="button" className="checkout-button" disabled={!newServiceShareImage} onClick={() => void shareServiceTicketImage()}><MessageCircle size={15}/> Kirim WA</button><button className="outline-button" onClick={() => setNewServiceTicket(null)}>Selesai</button></div></section></div>}      {serviceOpen && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setServiceOpen(false) }}><form className="service-modal" onSubmit={createServiceTicket}><div className="modal-heading"><div className="service-modal-icon"><Wrench size={19}/></div><div><h2>Daftarkan service</h2><p>Buat tiket perbaikan perangkat pelanggan.</p></div><button type="button" onClick={() => setServiceOpen(false)} aria-label="Tutup"><X size={18}/></button></div><div className="form-grid"><label>Nama pelanggan<input required value={serviceForm.customer} onChange={e => setServiceForm({...serviceForm, customer: e.target.value})} placeholder="Nama lengkap"/></label><label>Nomor WhatsApp<input value={serviceForm.phone} onChange={e => setServiceForm({...serviceForm, phone: e.target.value})} placeholder="08xxxxxxxxxx"/></label><label className="form-wide">Perangkat<input required value={serviceForm.device} onChange={e => setServiceForm({...serviceForm, device: e.target.value})} placeholder="Contoh: ASUS VivoBook 14"/></label><label className="form-wide">Keluhan<textarea value={serviceForm.issue} onChange={e => setServiceForm({...serviceForm, issue: e.target.value})} placeholder="Ceritakan kendala perangkat..." rows={3}/></label><label className="form-wide">Estimasi biaya<input type="number" min="0" value={serviceForm.cost} onChange={e => setServiceForm({...serviceForm, cost: e.target.value})} placeholder="0"/></label></div><div className="modal-actions"><button type="button" className="outline-button" onClick={() => setServiceOpen(false)}>Batal</button><button type="submit" className="checkout-button"><Wrench size={15}/> Buat tiket service</button></div></form></div>}
       {productOpen && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setProductOpen(false) }}><form className="service-modal" onSubmit={saveProduct}><div className="modal-heading"><div className="service-modal-icon"><Package size={19}/></div><div><h2>{productForm.id ? 'Edit produk' : 'Tambah produk'}</h2><p>Isi informasi produk dan jumlah stok awal.</p></div><button type="button" onClick={() => setProductOpen(false)} aria-label="Tutup"><X size={18}/></button></div>{productImagePreview && <img className="product-image-preview" src={productImagePreview} alt="Pratinjau foto produk"/>}<div className="form-grid"><label className="form-wide">Foto produk<input type="file" accept="image/*" onChange={(event) => { const file = event.target.files?.[0]; if (file) { setProductImageFile(file); setProductImagePreview(URL.createObjectURL(file)) } }}/><small>Format gambar, maksimal 5 MB. Kosongkan untuk mempertahankan foto saat ini.</small></label><label className="form-wide">Nama produk<input required maxLength={150} value={productForm.name} onChange={(event) => setProductForm({...productForm, name: event.target.value})} placeholder="Nama produk"/></label><label className="form-wide">Spesifikasi<textarea maxLength={1000} rows={3} value={productForm.specification} onChange={(event) => setProductForm({...productForm, specification: event.target.value})} placeholder="Contoh: RAM 8 GB, SSD 512 GB, warna hitam"/></label><label>Kategori<select value={productForm.category} onChange={(event) => { const category = event.target.value; setProductForm((value) => ({...value, category, sku: value.id ? value.sku : nextProductSku(category, products)})) }}>{categories.filter((category) => category !== 'Semua').map((category) => <option key={category}>{category}</option>)}<option>Lainnya</option></select></label><label>SKU<input value={productForm.sku} readOnly={!productForm.id} onChange={(event) => setProductForm({...productForm, sku: event.target.value})} placeholder="Dibuat otomatis"/></label><label>Harga (Rp)<input required type="number" min="0" value={productForm.price} onChange={(event) => setProductForm({...productForm, price: event.target.value})} placeholder="0"/></label><label>Stok<input required type="number" min="0" value={productForm.stock} onChange={(event) => setProductForm({...productForm, stock: event.target.value})} placeholder="0"/></label></div><div className="modal-actions"><button type="button" className="outline-button" onClick={() => setProductOpen(false)}>Batal</button><button type="submit" className="checkout-button">Simpan produk</button></div></form></div>}
-      {profileOpen && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setProfileOpen(false) }}><form className="service-modal" onSubmit={saveProfile}><div className="modal-heading"><div className="service-modal-icon"><UserRound size={19}/></div><div><h2>Edit profil</h2><p>Perbarui informasi akun pengguna Anda.</p></div><button type="button" onClick={() => setProfileOpen(false)} aria-label="Tutup"><X size={18}/></button></div><div className="profile-form"><div className="profile-preview">{profile.avatarUrl ? <img src={profile.avatarUrl} alt="Foto profil"/> : <span>{profile.name.slice(0, 1).toUpperCase()}</span>}</div><label className="avatar-upload"><Camera size={15}/> Pilih foto<input type="file" name="avatar" accept="image/*"/></label></div><div className="form-grid"><label className="form-wide">Nama lengkap<input required maxLength={100} value={profile.name} onChange={(e) => setProfile({...profile, name: e.target.value})} placeholder="Nama Anda"/></label><label className="form-wide">Email<input required type="email" value={profile.email} onChange={(e) => setProfile({...profile, email: e.target.value})} placeholder="nama@email.com"/></label><label className="form-wide">Kata sandi baru <small>(kosongkan jika tidak diubah)</small><input type="password" minLength={6} autoComplete="new-password" value={profile.password} onChange={(e) => setProfile({...profile, password: e.target.value})} placeholder="Minimal 6 karakter"/></label></div><div className="modal-actions"><button type="button" className="outline-button" onClick={() => setProfileOpen(false)}>Batal</button><button type="submit" disabled={profileSaving} className="checkout-button">{profileSaving ? 'Menyimpan…' : 'Simpan perubahan'}</button></div></form></div>}
+      {accountMenuOpen && isSupabaseConfigured && <div className="account-dropdown" ref={accountMenuRef}><div className="account-dropdown-heading"><strong>{profile.name}</strong><small>{profile.email}</small></div><button onClick={() => { setAccountMenuOpen(false); setProfileOpen(true) }}><UserRound size={15}/> Edit data akun</button><button onClick={() => { setAccountMenuOpen(false); setPasswordOpen(true) }}><LockKeyhole size={15}/> Ubah password</button><button className="account-logout-action" onClick={() => { setAccountMenuOpen(false); void logoutStaff() }}><LogOut size={15}/> Logout</button></div>}
+      {passwordOpen && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setPasswordOpen(false) }}><form className="service-modal" onSubmit={saveNewPassword}><div className="modal-heading"><div className="service-modal-icon"><LockKeyhole size={19}/></div><div><h2>Ubah password</h2><p>Gunakan password baru minimal 6 karakter.</p></div><button type="button" onClick={() => setPasswordOpen(false)} aria-label="Tutup"><X size={18}/></button></div><div className="form-grid"><label className="form-wide">Password baru<input required minLength={6} type="password" autoComplete="new-password" value={newPassword} onChange={(event) => setNewPassword(event.target.value)} placeholder="Minimal 6 karakter"/></label><label className="form-wide">Ulangi password baru<input required minLength={6} type="password" autoComplete="new-password" value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} placeholder="Ketik ulang password"/></label></div><div className="modal-actions"><button type="button" className="outline-button" onClick={() => setPasswordOpen(false)}>Batal</button><button type="submit" className="checkout-button">Simpan password</button></div></form></div>}
+      {profileOpen && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setProfileOpen(false) }}><form className="service-modal" onSubmit={saveProfile}><div className="modal-heading"><div className="service-modal-icon"><UserRound size={19}/></div><div><h2>Edit profil</h2><p>Perbarui informasi akun pengguna Anda.</p></div><button type="button" onClick={() => setProfileOpen(false)} aria-label="Tutup"><X size={18}/></button></div><div className="profile-form"><div className="profile-preview">{profile.avatarUrl ? <img src={profile.avatarUrl} alt="Foto profil"/> : <span>{profile.name.slice(0, 1).toUpperCase()}</span>}</div><label className="avatar-upload"><Camera size={15}/> Pilih foto<input type="file" name="avatar" accept="image/*"/></label></div><div className="form-grid"><label className="form-wide">Nama lengkap<input required maxLength={100} value={profile.name} onChange={(e) => setProfile({...profile, name: e.target.value})} placeholder="Nama Anda"/></label><label className="form-wide">Email<input required type="email" value={profile.email} onChange={(e) => setProfile({...profile, email: e.target.value})} placeholder="nama@email.com"/></label></div><div className="modal-actions"><button type="button" className="outline-button" onClick={() => setProfileOpen(false)}>Batal</button><button type="submit" disabled={profileSaving} className="checkout-button">{profileSaving ? 'Menyimpan…' : 'Simpan perubahan'}</button></div></form></div>}
       {clearDataKind && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !clearDataLoading) { setClearDataKind(null); setClearDataText(''); setClearDataStep('review') } }}><section className="delete-invoice-dialog clear-data-dialog"><div className="delete-dialog-icon"><Trash2 size={21}/></div><h2>{clearDataStep === 'review' ? 'Kosongkan data?' : 'Konfirmasi pengosongan data'}</h2><p>{clearDataStep === 'review' ? ({ service: `Semua ${tickets.length} tiket service dan invoice service yang terhubung akan dihapus permanen.`, customers: `Nama dan nomor kontak pelanggan akan dihapus dari ${customers.length} entri pelanggan serta data transaksi dan service terkait. Invoice dan tiket tetap tersimpan sebagai Pelanggan umum.`, invoices: `Semua ${sales.length} data transaksi/invoice beserta seluruh rincian barangnya akan dihapus permanen. Tiket service tetap ada dan dapat ditagihkan kembali.` }[clearDataKind]) : 'Tindakan ini langsung mengubah data di database dan tidak dapat dibatalkan. Ketik KOSONGKAN untuk melanjutkan.'}</p><div className="delete-invoice-summary"><span>Bagian</span><strong>{{ service: 'Service', customers: 'Pelanggan', invoices: 'Invoice' }[clearDataKind]}</strong><span>Jumlah yang tampil</span><strong>{{ service: tickets.length, customers: customers.length, invoices: sales.length }[clearDataKind]}</strong><span>Database</span><strong>{supabase ? 'Supabase' : 'Mode lokal'}</strong></div>{clearDataStep === 'verify' && <label className="delete-confirm-field">Ketik KOSONGKAN<input autoFocus value={clearDataText} onChange={(event) => setClearDataText(event.target.value)} placeholder="KOSONGKAN"/></label>}<div className="modal-actions"><button className="outline-button" disabled={clearDataLoading} onClick={() => { if (clearDataStep === 'verify') { setClearDataStep('review'); setClearDataText('') } else setClearDataKind(null) }}>{clearDataStep === 'verify' ? 'Kembali' : 'Batal'}</button>{clearDataStep === 'review' ? <button className="checkout-button delete-continue" onClick={() => setClearDataStep('verify')}>Lanjutkan</button> : <button className="checkout-button delete-final" disabled={clearDataLoading || clearDataText.trim() !== 'KOSONGKAN'} onClick={() => void clearOperationalData()}>{clearDataLoading ? 'Mengosongkan…' : 'Kosongkan permanen'}</button>}</div></section></div>}
       {invoiceToDelete && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !deleteInvoiceLoading) { setInvoiceToDelete(null); setDeleteInvoiceText(''); setDeleteInvoiceStep('review') } }}><section className="delete-invoice-dialog"><div className="delete-dialog-icon"><Trash2 size={21}/></div><h2>{deleteInvoiceStep === 'review' ? 'Hapus invoice?' : 'Konfirmasi penghapusan'}</h2><p>{deleteInvoiceStep === 'review' ? 'Invoice dan seluruh rincian barangnya akan dihapus permanen.' : 'Untuk memastikan, ketik nomor invoice persis seperti yang tertera.'}</p><div className="delete-invoice-summary"><span>Nomor invoice</span><strong>{invoiceToDelete.invoice_no}</strong><span>Pelanggan</span><strong>{invoiceToDelete.customer_name || 'Pelanggan umum'}</strong><span>Total</span><strong>{rupiah(invoiceToDelete.total)}</strong></div>{deleteInvoiceStep === 'verify' && <label className="delete-confirm-field">Ketik nomor invoice<input autoFocus value={deleteInvoiceText} onChange={(event) => setDeleteInvoiceText(event.target.value)} placeholder={invoiceToDelete.invoice_no}/></label>}<div className="modal-actions"><button className="outline-button" disabled={deleteInvoiceLoading} onClick={() => { if (deleteInvoiceStep === 'verify') { setDeleteInvoiceStep('review'); setDeleteInvoiceText('') } else setInvoiceToDelete(null) }}>{deleteInvoiceStep === 'verify' ? 'Kembali' : 'Batal'}</button>{deleteInvoiceStep === 'review' ? <button className="checkout-button delete-continue" onClick={() => setDeleteInvoiceStep('verify')}>Lanjutkan</button> : <button className="checkout-button delete-final" disabled={deleteInvoiceLoading || deleteInvoiceText.trim() !== invoiceToDelete.invoice_no} onClick={() => void deleteInvoice()}>{deleteInvoiceLoading ? 'Menghapus…' : 'Hapus permanen'}</button>}</div></section></div>}
       {invoiceEdit && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setInvoiceEdit(null) }}><form className="service-modal invoice-edit-modal" onSubmit={saveInvoiceEdit}><div className="modal-heading"><div className="service-modal-icon"><ReceiptText size={19}/></div><div><h2>Edit invoice</h2><p>{invoiceEdit.sale.invoice_no}</p></div><button type="button" onClick={() => setInvoiceEdit(null)} aria-label="Tutup"><X size={18}/></button></div><div className="form-grid"><label className="form-wide">Nama pelanggan<input value={invoiceEdit.sale.customer_name || ''} onChange={(event) => setInvoiceEdit((value) => value ? { ...value, sale: { ...value.sale, customer_name: event.target.value } } : value)}/></label><label className="form-wide">Nomor HP pelanggan<input type="tel" value={invoiceEdit.sale.customer_phone || ''} onChange={(event) => setInvoiceEdit((value) => value ? { ...value, sale: { ...value.sale, customer_phone: event.target.value } } : value)}/></label><label className="form-wide">Metode pembayaran<select value={invoiceEdit.sale.payment_method} onChange={(event) => setInvoiceEdit((value) => value ? { ...value, sale: { ...value.sale, payment_method: event.target.value } } : value)}>{['Tunai','QRIS','Transfer'].map((method) => <option key={method}>{method}</option>)}</select></label></div>{invoiceEdit.items.length > 0 && <div className="invoice-edit-lines"><strong>Rincian barang/service</strong>{invoiceEdit.items.map((item) => <div key={item.id}><span>{item.product_name}</span><label>Qty<input type="number" min="1" value={item.quantity} onChange={(event) => setInvoiceEdit((value) => value ? { ...value, items: value.items.map((line) => line.id === item.id ? { ...line, quantity: Math.max(1, Number(event.target.value) || 1) } : line) } : value)}/></label><label>Harga<input type="number" min="0" value={item.unit_price} onChange={(event) => setInvoiceEdit((value) => value ? { ...value, items: value.items.map((line) => line.id === item.id ? { ...line, unit_price: Math.max(0, Number(event.target.value) || 0) } : line) } : value)}/></label></div>)}<div className="invoice-edit-total">Total baru <strong>{rupiah(invoiceEdit.items.reduce((sum, item) => sum + item.quantity * item.unit_price, 0))}</strong></div></div>}<div className="modal-actions"><button type="button" className="outline-button" onClick={() => setInvoiceEdit(null)}>Batal</button><button type="submit" className="checkout-button">Simpan perubahan</button></div></form></div>}
       {scanMode && <div className="modal-backdrop scanner-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setScanMode(null) }}><section className="scanner-modal"><div className="modal-heading"><div className="service-modal-icon"><ScanLine size={19}/></div><div><h2>Verifikasi QR keaslian invoice</h2><p>Arahkan kamera ke QR verifikasi pada invoice.</p></div><button type="button" onClick={() => setScanMode(null)} aria-label="Tutup pemindai"><X size={18}/></button></div><div className="scanner-video-frame"><video ref={scannerVideoRef} autoPlay muted playsInline/><span className="scanner-frame-guide"/></div><p className="scanner-hint">Izinkan akses kamera pada browser. Di HP, kamera belakang akan dipilih jika tersedia.</p><div className="modal-actions"><button className="outline-button" onClick={() => setScanMode(null)}>Batal</button></div></section></div>}
       {invoiceVerification && <div className="modal-backdrop scanner-backdrop"><section className={`scan-result-modal ${invoiceVerification.valid ? 'valid' : 'invalid'}`}><div className="modal-heading"><div className="service-modal-icon"><ScanLine size={19}/></div><div><h2>Hasil verifikasi invoice</h2><p>{invoiceVerification.valid ? 'Invoice ini terdaftar dan cocok dengan data RAP Computer.' : 'Invoice tidak dapat dinyatakan asli.'}</p></div><button type="button" onClick={() => setInvoiceVerification(null)} aria-label="Tutup hasil"><X size={18}/></button></div><div className="scan-result-status">{invoiceVerification.valid ? 'INVOICE ASLI DARI RAP COMPUTER' : 'INVOICE TIDAK VALID'}</div><dl><dt>No. invoice</dt><dd>{invoiceVerification.invoice}</dd>{invoiceVerification.customer && <><dt>Pelanggan</dt><dd>{invoiceVerification.customer}</dd></>}{invoiceVerification.date && <><dt>Tanggal</dt><dd>{new Date(invoiceVerification.date).toLocaleString('id-ID')}</dd></>}{invoiceVerification.payment && <><dt>Pembayaran</dt><dd>{invoiceVerification.payment}</dd></>}{invoiceVerification.total !== undefined && <><dt>Total tersimpan</dt><dd>{rupiah(invoiceVerification.total)}</dd></>}<dt>Keterangan</dt><dd>{invoiceVerification.details}</dd></dl><p className="scan-security-note">Pemeriksaan ini mencocokkan isi QR dengan data transaksi aplikasi. QR statis masih dapat disalin; ini bukan tanda tangan digital.</p><div className="modal-actions"><button className="checkout-button" onClick={() => setInvoiceVerification(null)}>Selesai</button></div></section></div>}
-      {receipt && <div className="modal-backdrop receipt-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setReceipt(null) }}><section className="receipt-modal"><div className="invoice-screen-preview"><article className="receipt-paper invoice-a5"><table className="invoice-table invoice-document"><colgroup><col className="invoice-col-no"/><col className="invoice-col-name"/><col className="invoice-col-spec"/><col className="invoice-col-qty"/><col className="invoice-col-price"/><col className="invoice-col-total"/></colgroup><thead><tr><th colSpan={6} className="invoice-page-head"><header className="invoice-head"><div className="invoice-brand"><img src="/assets/invoice-logo-cropped.png" alt="Logo RAP Komputer"/><div className="invoice-contact"><span className="invoice-address">Jl. Simpang Permata No. 24 RT. 13 RW. 03 Desa Dirgahayu Kecamatan Pulau Laut Utara Kalimantan Selatan</span><span className="invoice-social"><svg className="social-instagram" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1" className="social-icon-dot"/></svg>@rapkomputer</span><span className="invoice-social"><svg className="social-whatsapp" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.52 3.48A11.82 11.82 0 0 0 12.1 0C5.55 0 .22 5.33.22 11.88c0 2.1.55 4.15 1.6 5.96L.12 24l6.32-1.66a11.9 11.9 0 0 0 5.66 1.44h.01c6.55 0 11.88-5.33 11.88-11.88 0-3.17-1.23-6.15-3.47-8.42ZM12.1 21.75a9.9 9.9 0 0 1-5.04-1.38l-.36-.21-3.75.98 1-3.66-.24-.38a9.84 9.84 0 0 1-1.51-5.22c0-5.47 4.45-9.92 9.92-9.92a9.86 9.86 0 0 1 7.02 2.91 9.86 9.86 0 0 1 2.9 7.02c0 5.47-4.45 9.92-9.92 9.92Zm5.44-7.43c-.3-.15-1.77-.87-2.05-.97-.27-.1-.47-.15-.67.15-.2.3-.77.97-.95 1.17-.17.2-.35.22-.65.07-.3-.15-1.26-.46-2.4-1.47-.89-.8-1.49-1.79-1.66-2.09-.18-.3-.02-.46.13-.61.13-.13.3-.35.45-.52.15-.17.2-.3.3-.5.1-.2.05-.38-.02-.53-.08-.15-.67-1.62-.92-2.22-.24-.58-.49-.5-.67-.51h-.57c-.2 0-.52.08-.79.38-.27.3-1.04 1.02-1.04 2.49s1.07 2.89 1.22 3.09c.15.2 2.1 3.2 5.08 4.49.71.31 1.26.5 1.69.64.71.23 1.36.2 1.87.12.57-.08 1.77-.72 2.02-1.42.25-.7.25-1.3.17-1.42-.08-.13-.27-.2-.57-.35Z"/></svg>0821-7194-6048</span><span className="invoice-social"><i className="social-email">✉</i>rizaldianggaprayoga@gmail.com</span></div></div><div className="invoice-recipient"><h2>INVOICE</h2><p className="invoice-number">{receipt.invoice}</p><div><span>Tanggal</span><strong>{new Date(receipt.date).toLocaleDateString('id-ID', { day: '2-digit', month: 'long', year: 'numeric' })}</strong><span>Kepada</span><strong>{receipt.customer}</strong><span>Telepon</span><strong>{receipt.customerPhone || '—'}</strong></div></div></header></th></tr><tr><th>NO</th><th>NAMA BARANG</th><th>SPESIFIKASI</th><th>QTY</th><th>HARGA</th><th>TOTAL HARGA</th></tr></thead><tbody>{receipt.items.map((item, index) => <tr key={item.id}><td>{index + 1}</td><td>{item.name}</td><td>{item.specification || '—'}</td><td>{item.quantity}</td><td>{rupiah(item.price)}</td><td>{rupiah(item.quantity * item.price)}</td></tr>)}</tbody><tfoot><tr><td colSpan={6} className="invoice-page-footer"><div className="invoice-lower"><div className="invoice-payment-box"><strong>PEMBAYARAN</strong><span>Metode: {receipt.payment}</span><strong className="invoice-account-label">No. Rekening:</strong><span>BNI a.n Putri Rahmah <b>0442792718</b></span><span>QRIS a.n RAP Computer <b>0442792718</b></span><span>No. Invoice: {receipt.invoice}</span><InvoiceVerificationQr invoice={receipt.invoice} total={receipt.total} date={receipt.date}/></div><div className="invoice-signatures"><div><strong>HORMAT KAMI</strong><span>Putri Rahmah</span></div><img className="invoice-paid-watermark" src="/assets/invoice-paid-stamp.jpg" alt="LUNAS"/><div><strong>PEMBELI</strong><span>{receipt.customer}</span></div></div><div className="invoice-total-area"><div className="invoice-total-box"><span>Total Order</span><strong>{rupiah(receipt.total)}</strong><span>Jumlah Bayar</span><strong>{rupiah(receipt.total)}</strong><span className="invoice-change">Kembalian</span><strong className="invoice-change">Rp 0</strong></div><div className="invoice-terms"><span>Dicetak pada {formatPrintedAt(receipt.printedAt || new Date().toISOString())} | {receipt.printCount ?? 0} x cetak</span><strong>Terimakasih sudah belanja di RAP COMPUTER</strong><span>Barang Yang Sudah Dibeli Tidak Dapat Di Batalkan</span><span>Barang tidak di ambil lebih dari 1 bulan</span><strong>BUKAN TANGGUNG JAWAB KAMI!!!</strong></div></div></div><footer className="invoice-footer">RAP KOMPUTER · Terima kasih telah berbelanja</footer></td></tr></tfoot></table></article></div><div className="invoice-print-pages"/><div className="modal-actions receipt-actions"><button className="outline-button" onClick={() => setReceipt(null)}>Tutup</button><button className="checkout-button" onClick={() => void printReceipt()}><span><CreditCard size={15}/> Cetak invoice A5</span></button></div></section></div>}
+      {receipt && <div className="modal-backdrop receipt-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setReceipt(null) }}><section className="receipt-modal"><div className="invoice-screen-preview"><article className="receipt-paper invoice-a5"><table className="invoice-table invoice-document"><colgroup><col className="invoice-col-no"/><col className="invoice-col-name"/><col className="invoice-col-spec"/><col className="invoice-col-qty"/><col className="invoice-col-price"/><col className="invoice-col-total"/></colgroup><thead><tr><th colSpan={6} className="invoice-page-head"><header className="invoice-head"><div className="invoice-brand"><img src="/assets/invoice-logo-cropped.png" alt="Logo RAP Komputer"/><div className="invoice-contact"><span className="invoice-address">Jl. Simpang Permata No. 24 RT. 13 RW. 03 Desa Dirgahayu Kecamatan Pulau Laut Utara Kalimantan Selatan</span><span className="invoice-social"><svg className="social-instagram" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1" className="social-icon-dot"/></svg>@rapkomputer</span><span className="invoice-social"><svg className="social-whatsapp" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.52 3.48A11.82 11.82 0 0 0 12.1 0C5.55 0 .22 5.33.22 11.88c0 2.1.55 4.15 1.6 5.96L.12 24l6.32-1.66a11.9 11.9 0 0 0 5.66 1.44h.01c6.55 0 11.88-5.33 11.88-11.88 0-3.17-1.23-6.15-3.47-8.42ZM12.1 21.75a9.9 9.9 0 0 1-5.04-1.38l-.36-.21-3.75.98 1-3.66-.24-.38a9.84 9.84 0 0 1-1.51-5.22c0-5.47 4.45-9.92 9.92-9.92a9.86 9.86 0 0 1 7.02 2.91 9.86 9.86 0 0 1 2.9 7.02c0 5.47-4.45 9.92-9.92 9.92Zm5.44-7.43c-.3-.15-1.77-.87-2.05-.97-.27-.1-.47-.15-.67.15-.2.3-.77.97-.95 1.17-.17.2-.35.22-.65.07-.3-.15-1.26-.46-2.4-1.47-.89-.8-1.49-1.79-1.66-2.09-.18-.3-.02-.46.13-.61.13-.13.3-.35.45-.52.15-.17.2-.3.3-.5.1-.2.05-.38-.02-.53-.08-.15-.67-1.62-.92-2.22-.24-.58-.49-.5-.67-.51h-.57c-.2 0-.52.08-.79.38-.27.3-1.04 1.02-1.04 2.49s1.07 2.89 1.22 3.09c.15.2 2.1 3.2 5.08 4.49.71.31 1.26.5 1.69.64.71.23 1.36.2 1.87.12.57-.08 1.77-.72 2.02-1.42.25-.7.25-1.3.17-1.42-.08-.13-.27-.2-.57-.35Z"/></svg>0821-7194-6048</span><span className="invoice-social"><i className="social-email">✉</i>rizaldianggaprayoga@gmail.com</span></div></div><div className="invoice-recipient"><h2>INVOICE</h2><p className="invoice-number">{receipt.invoice}{isReturnedStatus(receipt.status) && <span className="invoice-return-invalid-stamp">TIDAK VALID · RETUR BARANG</span>}</p><div><span>Tanggal</span><strong>{new Date(receipt.date).toLocaleDateString('id-ID', { day: '2-digit', month: 'long', year: 'numeric' })}</strong><span>Kepada</span><strong>{receipt.customer}</strong><span>Telepon</span><strong>{receipt.customerPhone || '—'}</strong></div></div></header></th></tr><tr><th>NO</th><th>NAMA BARANG</th><th>SPESIFIKASI</th><th>QTY</th><th>HARGA</th><th>TOTAL HARGA</th></tr></thead><tbody>{receipt.items.map((item, index) => <tr key={item.id}><td>{index + 1}</td><td>{item.name}</td><td>{item.specification || '—'}</td><td>{item.quantity}</td><td>{rupiah(item.price)}</td><td>{rupiah(item.quantity * item.price)}</td></tr>)}</tbody><tfoot><tr><td colSpan={6} className="invoice-page-footer"><div className="invoice-lower"><div className="invoice-payment-box"><strong>PEMBAYARAN</strong><span>Metode: {receipt.payment}</span><strong className="invoice-account-label">No. Rekening:</strong><span>BNI a.n Putri Rahmah <b>0442792718</b></span><span>QRIS a.n RAP Computer <b>0442792718</b></span><span>No. Invoice: {receipt.invoice}</span><InvoiceVerificationQr invoice={receipt.invoice} total={receipt.total} date={receipt.date}/></div><div className="invoice-signatures"><div><strong>HORMAT KAMI</strong><span>Putri Rahmah</span></div><img className="invoice-paid-watermark" src="/assets/invoice-paid-stamp.jpg" alt="LUNAS"/><div><strong>PEMBELI</strong><span>{receipt.customer}</span></div></div><div className="invoice-total-area"><div className="invoice-total-box">{Boolean(receipt.discount) && <><span>Diskon</span><strong>{rupiah(receipt.discount || 0)}</strong></>}<span>Total Order</span><strong>{rupiah(receipt.total)}</strong><span>Jumlah Bayar</span><strong>{rupiah(receipt.total)}</strong><span className="invoice-change">Kembalian</span><strong className="invoice-change">Rp 0</strong></div><div className="invoice-terms"><span>Dicetak pada {formatPrintedAt(receipt.printedAt || new Date().toISOString())} | {receipt.printCount ?? 0} x cetak</span><strong>Terimakasih sudah belanja di RAP COMPUTER</strong><span>Barang Yang Sudah Dibeli Tidak Dapat Di Batalkan</span><span>Barang tidak di ambil lebih dari 1 bulan</span><strong>BUKAN TANGGUNG JAWAB KAMI!!!</strong></div></div></div><footer className="invoice-footer">RAP KOMPUTER · Terima kasih telah berbelanja</footer></td></tr></tfoot></table></article></div><div className="invoice-print-pages"/><div className="modal-actions receipt-actions"><button className="outline-button" onClick={() => setReceipt(null)}>Tutup</button><button className="checkout-button" onClick={() => void printReceipt()}><span><CreditCard size={15}/> Cetak invoice A5</span></button></div></section></div>}
       {notice && <div className="toast"><span><Check size={16}/></span>{notice}<button onClick={() => setNotice('')}><X size={16}/></button></div>}
     </main>
   )

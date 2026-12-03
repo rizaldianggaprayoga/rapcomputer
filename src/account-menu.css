@@ -1,0 +1,16 @@
+.account-dropdown{position:fixed;z-index:30;top:58px;right:28px;width:230px;padding:8px;border:1px solid #ececf3;border-radius:12px;background:#fff;box-shadow:0 18px 50px #24253620}
+.account-dropdown-heading{display:grid;gap:4px;padding:10px 11px 12px;border-bottom:1px solid #f0f0f4;margin-bottom:5px}
+.account-dropdown-heading strong{color:#333447;font-size:11px}.account-dropdown-heading small{overflow:hidden;color:#9294a4;font-size:9px;text-overflow:ellipsis;white-space:nowrap}
+.account-dropdown>button{width:100%;height:37px;display:flex;align-items:center;gap:10px;padding:0 11px;border:0;border-radius:7px;background:transparent;color:#54566a;text-align:left;font-size:10px;font-weight:600}
+.account-dropdown>button:hover{background:#f6f5ff;color:#6655e8}.account-dropdown>button.account-logout-action{margin-top:4px;border-top:1px solid #f0f0f4;border-radius:0 0 7px 7px;color:#d05b5b}
+.admin-chat-list>button.unread{background:#fffaf3}.admin-chat-list>button>b{display:flex;align-items:center;justify-content:space-between;gap:8px}.admin-chat-list>button>b i{padding:3px 6px;border-radius:99px;background:#fff0e4;color:#e4874d;font-size:8px;font-style:normal;font-weight:700}
+.top-profile-column .date-chip{width:100%;margin-right:0!important;justify-content:flex-end;text-align:right}
+.row-action-dropdown{position:relative;display:inline-block}
+.row-action-dropdown>summary{height:29px;min-width:78px;display:flex;align-items:center;justify-content:center;gap:5px;padding:0 9px;border:1px solid #e9e9f0;border-radius:7px;background:#fff;color:#58596b;cursor:pointer;list-style:none;font-size:9px;font-weight:600}
+.row-action-dropdown>summary::-webkit-details-marker{display:none}.row-action-dropdown[open]>summary{border-color:#c9c2fa;color:#6655e8;background:#faf9ff}
+.row-action-menu{position:absolute;z-index:12;top:calc(100% + 5px);right:0;min-width:172px;display:grid;gap:2px;padding:5px;border:1px solid #ececf3;border-radius:9px;background:#fff;box-shadow:0 12px 32px #25263820}
+.row-action-menu>a,.row-action-menu>button{width:100%;min-height:33px;display:flex;align-items:center;gap:8px;padding:0 9px;border:0;border-radius:6px;background:transparent;color:#55576a;text-align:left;text-decoration:none;font-size:9px;font-weight:600;white-space:nowrap}
+.row-action-menu>a:hover,.row-action-menu>button:hover{background:#f5f4ff;color:#6655e8}.row-action-menu>button.danger{color:#c85d5d}.row-action-menu>button.danger:hover{background:#fff2f1;color:#b94747}
+.manager-panel:has(.row-action-dropdown[open]),.manager-panel:has(.row-action-dropdown[open]) .manager-table-wrap{overflow:visible}
+.invoice-return-invalid-badge{display:inline-flex;padding:5px 7px;border:1px solid #f4caca;border-radius:6px;background:#fff1f1;color:#bd3939;font-size:8px;font-weight:800;letter-spacing:.25px}
+.invoice-return-invalid-stamp{display:block!important;width:max-content;margin-top:3px;padding:2px 5px!important;border:1px solid #c83f3f!important;border-radius:3px;background:#fff1f1!important;color:#b52f2f!important;font-size:6px!important;font-weight:800!important;line-height:1.2}
