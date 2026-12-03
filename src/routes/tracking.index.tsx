@@ -38,9 +38,10 @@ function TrackingSearchPage() {
 
   useEffect(() => {
     if (!chatThread || !chatKey || !supabase) return
+    const client = supabase
     let active = true
     const load = async () => {
-      const { data, error: loadError } = await supabase.rpc('get_service_chat_messages', { p_thread_id: chatThread, p_visitor_key: chatKey })
+      const { data, error: loadError } = await client.rpc('get_service_chat_messages', { p_thread_id: chatThread, p_visitor_key: chatKey })
       if (!active) return
       if (loadError) setChatError('Percakapan tidak dapat dimuat. Pastikan migrasi chat sudah dijalankan.')
       else setChatMessages((data || []) as ChatMessage[])
@@ -76,9 +77,10 @@ function TrackingSearchPage() {
 
   useEffect(() => {
     if (!supabase) return
+    const client = supabase
     let active = true
     const loadStoreInfo = async () => {
-      const { data, error: settingsError } = await supabase.rpc('get_public_store_info')
+      const { data, error: settingsError } = await client.rpc('get_public_store_info')
       const settings = data?.[0] as PublicStoreInfo | undefined
       if (!active) return
       setStoreInfoAvailable(!settingsError && Boolean(settings))
@@ -87,10 +89,10 @@ function TrackingSearchPage() {
     void loadStoreInfo()
     const timer = window.setInterval(() => void loadStoreInfo(), 30_000)
     window.addEventListener('focus', loadStoreInfo)
-    const channel = supabase.channel('public-admin-presence-status')
+    const channel = client.channel('public-admin-presence-status')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'admin_presence_status' }, () => void loadStoreInfo())
       .subscribe()
-    return () => { active = false; window.clearInterval(timer); window.removeEventListener('focus', loadStoreInfo); void supabase.removeChannel(channel) }
+    return () => { active = false; window.clearInterval(timer); window.removeEventListener('focus', loadStoreInfo); void client.removeChannel(channel) }
   }, [])
 
   async function findTicket(code: string) {

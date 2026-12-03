@@ -328,12 +328,13 @@ function PointOfSale() {
       }
     }
     touchPresence(true)
-    const timer = window.setInterval(touchPresence, 30_000)
-    document.addEventListener('visibilitychange', touchPresence)
+    const timer = window.setInterval(() => touchPresence(), 30_000)
+    const onVisibilityChange = () => touchPresence()
+    document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
       active = false
       window.clearInterval(timer)
-      document.removeEventListener('visibilitychange', touchPresence)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       void client.rpc('clear_staff_presence', { p_presence_id: presenceId })
     }
   }, [signedIn])
@@ -421,6 +422,24 @@ function PointOfSale() {
     return () => { active = false }
   }, [newServiceTicket])
 
+  function openWhatsAppAppOrWeb(phone: string, message: string) {
+    const query = `${phone ? `phone=${encodeURIComponent(phone)}&` : ''}text=${encodeURIComponent(message)}`
+    const appUrl = `whatsapp://send?${query}`
+    const webUrl = `https://web.whatsapp.com/send?${query}`
+    let appTakenOver = false
+    const noteAppLaunch = () => { if (document.visibilityState === 'hidden' || !document.hasFocus()) appTakenOver = true }
+    document.addEventListener('visibilitychange', noteAppLaunch)
+    window.addEventListener('blur', noteAppLaunch, { once: true })
+    window.location.href = appUrl
+    window.setTimeout(() => {
+      document.removeEventListener('visibilitychange', noteAppLaunch)
+      window.removeEventListener('blur', noteAppLaunch)
+      if (appTakenOver || document.visibilityState === 'hidden' || !document.hasFocus()) return
+      // Replace the current tab so a failed app handoff does not leave a dead tracking tab behind.
+      window.location.replace(webUrl)
+    }, 2200)
+  }
+
   async function shareServiceTicketImage() {
     if (!newServiceTicket || !newServiceShareImage) return
     const trackingUrl = `${window.location.origin}/tracking`
@@ -431,9 +450,8 @@ function PointOfSale() {
     download.click()
     const digits = (newServiceTicket.customer_phone || '').replace(/\D/g, '')
     const phone = digits.startsWith('0') ? `62${digits.slice(1)}` : digits.startsWith('8') ? `62${digits}` : digits
-    const whatsappUrl = `whatsapp://send${phone ? `?phone=${phone}&text=${encodeURIComponent(message)}` : `?text=${encodeURIComponent(message)}`}`
-    window.location.href = whatsappUrl
-    setNotice(`WhatsApp dibuka${phone ? ` ke ${newServiceTicket.customer_phone}` : ''} dengan teks template. JPG ${newServiceTicket.ticket_no} diunduh; lampirkan JPG tersebut di chat.`)
+    openWhatsAppAppOrWeb(phone, message)
+    setNotice(`Mencoba membuka WhatsApp${phone ? ` ke ${newServiceTicket.customer_phone}` : ''}. Jika aplikasinya tidak tersedia, halaman ini beralih ke WhatsApp Web. JPG ${newServiceTicket.ticket_no} diunduh untuk dilampirkan di chat.`)
   }
 
   async function loadWorkspaceData() {
@@ -528,7 +546,7 @@ function PointOfSale() {
     const invoiceCustomerPhone = customerPhone.trim()
     const existingInvoice = selectedServiceTicketId ? sales.find((sale) => sale.service_ticket_id === selectedServiceTicketId) : undefined
     if (existingInvoice) {
-      setReceipt({ invoice: existingInvoice.invoice_no, date: existingInvoice.created_at, customer: existingInvoice.customer_name || invoiceCustomer, customerPhone: existingInvoice.customer_phone || '', payment: existingInvoice.payment_method, items: (saleItems[existingInvoice.id] || []).map((item) => ({ id: item.id, name: item.product_name, specification: item.specification || (item.product_id ? products.find((product) => product.id === item.product_id)?.specification : '') || '', quantity: item.quantity, price: item.unit_price })), total: existingInvoice.total, discount: existingInvoice.discount || 0, serviceTicketId: selectedServiceTicketId, saleId: existingInvoice.id, status: existingInvoice.status })
+      void sendInvoiceWhatsApp(existingInvoice)
       setCart([])
       setSelectedServiceTicketId(null)
       setCustomer('Pelanggan umum')
@@ -539,6 +557,11 @@ function PointOfSale() {
     }
     const invoice = `${supabase ? 'INV' : 'DEMO'}-${new Date().toISOString().slice(2, 10).replaceAll('-', '')}-${Math.floor(1000 + Math.random() * 9000)}`
     let completedSaleId: string | undefined
+    let pendingWhatsAppWindow: Window | null = null
+    if (invoiceCustomerPhone) {
+      pendingWhatsAppWindow = window.open('', 'rap-computer-whatsapp')
+      if (pendingWhatsAppWindow) (window as WindowWithRapWhatsApp).rapComputerWhatsApp = pendingWhatsAppWindow
+    }
     if (supabase) {
       const client = supabase
       const savedAt = new Date().toISOString()
@@ -546,10 +569,10 @@ function PointOfSale() {
         p_sale: { invoice_no: invoice, customer_name: invoiceCustomer, customer_phone: invoiceCustomerPhone || null, subtotal, discount: appliedDiscount, total: payableTotal, payment_method: payment, service_ticket_id: selectedServiceTicketId, invoice_saved_at: savedAt },
         p_items: cart.map((line) => ({ product_id: line.id.startsWith('service:') ? null : line.id, product_name: line.name, specification: line.specification?.trim() || '', quantity: line.quantity, unit_price: line.price, line_total: line.price * line.quantity })),
       })
-      if (error || !saleId) { setNotice(`Transaksi gagal: ${error?.message || 'Respons server tidak valid.'}`); return }
+      if (error || !saleId) { pendingWhatsAppWindow?.close(); setNotice(`Transaksi gagal: ${error?.message || 'Respons server tidak valid.'}`); return }
       completedSaleId = saleId as string
       const { data: insertedItems, error: itemError } = await client.from('sale_items').select('id,sale_id,product_id,product_name,specification,quantity,unit_price,line_total').eq('sale_id', saleId)
-      if (itemError) { setNotice(`Transaksi tersimpan, tetapi rincian gagal dimuat: ${itemError.message}`); return }
+      if (itemError) { pendingWhatsAppWindow?.close(); setNotice(`Transaksi tersimpan, tetapi rincian gagal dimuat: ${itemError.message}`); return }
       setSales((items) => [{ id: saleId as string, invoice_no: invoice, customer_name: invoiceCustomer, customer_phone: invoiceCustomerPhone || null, total: payableTotal, discount: appliedDiscount, payment_method: payment, status: 'paid', created_at: savedAt, service_ticket_id: selectedServiceTicketId, receipt_printed_at: null, invoice_saved_at: savedAt }, ...items])
       setSaleItems((items) => ({ ...items, [saleId as string]: (insertedItems || []).map((item) => ({ ...item, quantity: Number(item.quantity), unit_price: Number(item.unit_price), line_total: Number(item.line_total) })) }))
         if (invoiceCustomer !== 'Pelanggan umum') setCustomers((items) => items.some((item) => item.name === invoiceCustomer) ? items : [{ name: invoiceCustomer, phone: invoiceCustomerPhone, source: 'Transaksi' }, ...items])
@@ -564,8 +587,16 @@ function PointOfSale() {
       if (invoiceCustomer !== 'Pelanggan umum') setCustomers((items) => items.some((item) => item.name === invoiceCustomer) ? items : [{ name: invoiceCustomer, phone: invoiceCustomerPhone, source: 'Transaksi' }, ...items])
     }
     if (supabase) void Promise.all([loadWorkspaceData(), loadProducts()])
-    setReceipt({ invoice, date: new Date().toISOString(), customer: invoiceCustomer, customerPhone: invoiceCustomerPhone, payment, items: cart.map((line) => ({ id: line.id, name: line.name, specification: line.specification || '', quantity: line.quantity, price: line.price })), total: payableTotal, discount: appliedDiscount, serviceTicketId: selectedServiceTicketId, saleId: completedSaleId, status: 'paid' })
-    setNotice(isSupabaseConfigured ? 'Transaksi berhasil disimpan ke Supabase.' : 'Transaksi demo berhasil. Hubungkan Supabase untuk menyimpan data.')
+    const savedAt = new Date().toISOString()
+    const savedSale: SaleRecord = { id: completedSaleId || crypto.randomUUID(), invoice_no: invoice, customer_name: invoiceCustomer, customer_phone: invoiceCustomerPhone || null, total: payableTotal, discount: appliedDiscount, payment_method: payment, status: 'paid', created_at: savedAt, service_ticket_id: selectedServiceTicketId, invoice_saved_at: savedAt }
+    const invoiceReceipt: Receipt = { invoice, date: savedAt, customer: invoiceCustomer, customerPhone: invoiceCustomerPhone, payment, items: cart.map((line) => ({ id: line.id, name: line.name, specification: line.specification || '', quantity: line.quantity, price: line.price })), total: payableTotal, discount: appliedDiscount, serviceTicketId: selectedServiceTicketId, saleId: completedSaleId, status: 'paid' }
+    if (invoiceCustomerPhone) {
+      setNotice('Invoice tersimpan. WhatsApp diarahkan ke pelanggan dan PDF invoice disiapkan untuk dilampirkan.')
+      void sendInvoiceWhatsApp(savedSale, invoiceReceipt, pendingWhatsAppWindow)
+    } else {
+      setReceipt(invoiceReceipt)
+      setNotice('Invoice tersimpan, tetapi nomor WhatsApp pelanggan belum diisi. Isi nomor agar invoice dapat dikirim.')
+    }
     setCart([])
     setSelectedServiceTicketId(null)
     setCustomer('Pelanggan umum')
@@ -666,10 +697,7 @@ function PointOfSale() {
     }
     setProducts((items) => items.map((item) => item.id === product.id ? { ...item, stock } : item))
     const movement = { product_id: product.id, product_name: product.name, quantity_change: stock - product.stock, reason: 'Penyesuaian manual', reference: null }
-    if (supabase) {
-      const { data } = await supabase.from('stock_movements').insert(movement).select('id,product_name,quantity_change,reason,reference,created_at').single()
-      if (data) setStockMovements((items) => [data, ...items])
-    } else setStockMovements((items) => [{ ...movement, id: crypto.randomUUID(), created_at: new Date().toISOString() }, ...items])
+    setStockMovements((items) => [{ ...movement, id: crypto.randomUUID(), created_at: new Date().toISOString() }, ...items])
   }
 
   async function logoutStaff() {
@@ -750,7 +778,7 @@ function PointOfSale() {
     setReceipt(getExistingInvoiceReceipt(sale))
   }
 
-  async function sendInvoiceWhatsApp(sale: SaleRecord) {
+  async function sendInvoiceWhatsApp(sale: SaleRecord, receiptOverride?: Receipt, preparedWindow?: Window | null) {
     const phone = (sale.customer_phone || '').replace(/\D/g, '')
     if (!phone) {
       setNotice(`Nomor WhatsApp untuk invoice ${sale.invoice_no} belum tersedia.`)
@@ -760,7 +788,10 @@ function PointOfSale() {
     const message = `Halo ${sale.customer_name || 'Pelanggan'}, berikut invoice RAP Computer Anda.\nNo. Invoice: ${sale.invoice_no}\nTotal: ${rupiah(sale.total)}\nTerima kasih telah berbelanja.`
     const whatsappUrl = `https://web.whatsapp.com/send?phone=${whatsappPhone}&text=${encodeURIComponent(message)}`
     const appWindow = window as WindowWithRapWhatsApp
-    let whatsappWindow = window.open(whatsappUrl, 'rap-computer-whatsapp')
+    let whatsappWindow = preparedWindow || window.open(whatsappUrl, 'rap-computer-whatsapp')
+    if (preparedWindow) {
+      try { preparedWindow.location.href = whatsappUrl } catch { /* The browser can isolate the prepared window. */ }
+    }
     if (!whatsappWindow && appWindow.rapComputerWhatsApp) {
       whatsappWindow = appWindow.rapComputerWhatsApp
       try { whatsappWindow.location.href = whatsappUrl } catch { /* Navigation may be blocked after WhatsApp isolates its window. */ }
@@ -769,7 +800,7 @@ function PointOfSale() {
       appWindow.rapComputerWhatsApp = whatsappWindow
       try { whatsappWindow.focus() } catch { /* WhatsApp may isolate its window from the opener. */ }
     }
-    const invoiceReceipt = getExistingInvoiceReceipt(sale)
+    const invoiceReceipt = receiptOverride || getExistingInvoiceReceipt(sale)
     setReceipt(invoiceReceipt)
     try {
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
@@ -814,7 +845,7 @@ function PointOfSale() {
     const trackingUrl = ticket.tracking_token ? `${window.location.origin}/tracking/${ticket.tracking_token}` : ''
     const message = `Halo ${ticket.customer_name}, status service ${ticket.ticket_no} (${ticket.device}) saat ini: ${ticket.status}.${trackingUrl ? ` Pantau progres: ${trackingUrl}` : ''}`
     const whatsappPhone = phone.startsWith('0') ? `62${phone.slice(1)}` : phone.startsWith('8') ? `62${phone}` : phone
-    window.open(`https://web.whatsapp.com/send?phone=${whatsappPhone}&text=${encodeURIComponent(message)}`, 'rap-computer-service-update')
+    openWhatsAppAppOrWeb(whatsappPhone, message)
   }
 
   function exportReportPdf() {
@@ -1166,7 +1197,7 @@ function PointOfSale() {
 
           <div className="pos-layout"><section className="catalog-panel"><div className="catalog-toolbar"><div className="search-box"><Search size={17}/><input value={query} onChange={(e) => { setQuery(e.target.value); setProductPage(1) }} placeholder="Cari nama produk atau SKU..."/><kbd>/</kbd></div><button className="scan-button" onClick={() => { setInvoiceVerification(null); setScanMode('invoice') }}><ScanLine size={16}/> Scan QR invoice</button></div><div className="category-row">{categories.map((item) => <button key={item} className={category === item ? 'selected' : ''} onClick={() => { setCategory(item); setProductPage(1) }}>{item}</button>)}<button className="category-next" onClick={() => { setCategory('Storage'); setProductPage(1) }}><ChevronRight size={16}/></button></div><div className="catalog-meta"><span><strong>{filtered.length}</strong> produk tersedia</span><button onClick={() => setNotice('Urutan produk: paling sering terjual')}><SlidersHorizontal size={14}/> Terpopuler <ChevronDown size={14}/></button></div><div className="product-grid">{visibleProducts.map((product) => <article className="product-card" key={product.id}><button type="button" className="product-image-button" onClick={() => setProductDetails(product)} aria-label={`Lihat rincian ${product.name}`}><div className={`product-art ${product.color}`}>{product.image_url ? <img className="product-photo" src={product.image_url} alt={product.name}/> : <span>{product.icon}</span>}<small>{product.stock} stok</small></div></button><div className="product-info"><small>{product.category} <span>·</span> {product.sku}</small><strong>{product.name}</strong><b>{rupiah(product.price)}</b><button type="button" className="add-product-action" onClick={() => addToCart(product)}><Plus size={13}/> Tambah</button></div></article>)}</div><div className="catalog-footer"><span>Menampilkan <strong>{filtered.length ? (productPage - 1) * productsPerPage + 1 : 0}–{Math.min(productPage * productsPerPage, filtered.length)}</strong> dari <strong>{filtered.length}</strong> produk</span><div><button aria-label="Halaman sebelumnya" disabled={productPage <= 1} onClick={() => setProductPage((page) => Math.max(1, page - 1))}><ChevronLeft size={15}/></button>{Array.from({ length: totalProductPages }, (_, index) => index + 1).map((page) => <button key={page} className={`page-number ${productPage === page ? 'current' : ''}`} onClick={() => setProductPage(page)}>{page}</button>)}<button aria-label="Halaman berikutnya" disabled={productPage >= totalProductPages} onClick={() => setProductPage((page) => Math.min(totalProductPages, page + 1))}><ChevronRight size={15}/></button></div></div></section>
 
-            <aside className={`cart-panel ${mobileCart ? 'mobile-visible' : ''}`}><div className="cart-head"><div><h3>Invoice <span>{totalQty}</span></h3><p>Rincian tagihan pelanggan</p></div><button className="clear-cart" onClick={() => { setCart([]); setSelectedServiceTicketId(null); setCustomerOption('general'); setCustomer('Pelanggan umum'); setCustomerPhone(''); setWalkInName('') }} disabled={!cart.length}><Trash2 size={15}/> Hapus</button><button className="close-cart" onClick={() => setMobileCart(false)}><X size={18}/></button></div><label className="field-label">PELANGGAN / TIKET SERVICE SELESAI</label><div className="customer-select"><span className="customer-icon"><UserRound size={16}/></span><select aria-label="Pilih pelanggan atau tiket service selesai" value={customerOption} onChange={(event) => { const value = event.target.value; if (value.startsWith('service:')) { const ticketId = value.slice(8); const ticket = availableServiceTickets.find((item) => item.id === ticketId); if (!ticket) return; setSelectedServiceTicketId(ticket.id); setCustomerOption(value); setCustomer(ticket.customer_name); setCustomerPhone(ticket.customer_phone || ''); setWalkInName(''); const serviceLine: CartLine = { id: `service:${ticket.id}`, name: `Service ${ticket.device}`, category: 'Service', sku: ticket.ticket_no, price: ticket.estimated_cost, stock: 999, icon: '🔧', color: 'blue', quantity: 1 }; setCart((items) => items.some((item) => item.id === serviceLine.id) ? items : [...items, serviceLine]) } else { setSelectedServiceTicketId(null); setCustomerOption(value); setWalkInName(''); if (value === 'general') { setCustomer('Pelanggan umum'); setCustomerPhone('') } else { const selected = customers.find((person) => `customer:${person.name}` === value); setCustomer(value.slice(9)); setCustomerPhone(selected?.phone || '') } } }}><option value="general">Pelanggan umum</option>{availableServiceTickets.length > 0 && <optgroup label="Tiket service selesai belum dicetak">{availableServiceTickets.map((ticket) => <option key={ticket.id} value={`service:${ticket.id}`}>{ticket.ticket_no} · {ticket.customer_name} · {ticket.device} · {rupiah(ticket.estimated_cost)}</option>)}</optgroup>}</select><ChevronDown size={16}/></div>{customerOption === 'general' && <div className="walk-in-fields"><label>Nama pembeli<input maxLength={120} value={walkInName} onChange={(event) => setWalkInName(event.target.value)} placeholder="Nama pelanggan (opsional)"/></label><label>Nomor HP<input type="tel" maxLength={30} value={customerPhone} onChange={(event) => setCustomerPhone(event.target.value)} placeholder="08xxxxxxxxxx"/></label></div>}<div className="cart-items">{cart.length ? cart.map((line) => <div className="cart-item" key={line.id}><div className={`mini-product ${line.color}`}>{line.icon}</div><div className="cart-item-info"><strong>{line.name}</strong><small>{rupiah(line.price)}</small><div className="quantity-control"><button onClick={() => adjust(line.id, -1)}><Minus size={12}/></button><span>{line.quantity}</span><button onClick={() => adjust(line.id, 1)}><Plus size={12}/></button></div></div><b className="line-total">{rupiah(line.price * line.quantity)}</b></div>) : <div className="empty-cart"><div><ShoppingCart size={22}/></div><strong>Invoice masih kosong</strong><span>Pilih produk atau tiket service selesai</span></div>}</div><label className="discount-entry"><Tag size={15}/> Diskon transaksi (Rp)<input type="number" min="0" max={subtotal} value={discount} onChange={(event) => setDiscount(Math.min(subtotal, Math.max(0, Number(event.target.value) || 0)))}/></label><div className="cart-summary"><div><span>Subtotal <small>({totalQty} item)</small></span><b>{rupiah(subtotal)}</b></div><div><span>Diskon</span><b>{rupiah(appliedDiscount)}</b></div><div className="total-row"><strong>Total pembayaran</strong><strong>{rupiah(payableTotal)}</strong></div></div><label className="field-label payment-label">METODE PEMBAYARAN</label><div className="payment-options">{['Tunai', 'QRIS', 'Transfer'].map((method) => <button key={method} className={payment === method ? 'chosen' : ''} onClick={() => setPayment(method)}>{method === 'Tunai' ? <Wallet size={16}/> : <CreditCard size={16}/>} {method}</button>)}</div><button className="checkout-button" disabled={!cart.length} onClick={completeSale}><span><CreditCard size={17}/> Simpan & cetak invoice</span><span>{rupiah(payableTotal)} <ArrowRight size={16}/></span></button><div className="secure-note"><Check size={13}/> Invoice tersimpan di menu Invoice</div></aside>
+            <aside className={`cart-panel ${mobileCart ? 'mobile-visible' : ''}`}><div className="cart-head"><div><h3>Invoice <span>{totalQty}</span></h3><p>Rincian tagihan pelanggan</p></div><button className="clear-cart" onClick={() => { setCart([]); setSelectedServiceTicketId(null); setCustomerOption('general'); setCustomer('Pelanggan umum'); setCustomerPhone(''); setWalkInName('') }} disabled={!cart.length}><Trash2 size={15}/> Hapus</button><button className="close-cart" onClick={() => setMobileCart(false)}><X size={18}/></button></div><label className="field-label">PELANGGAN / TIKET SERVICE SELESAI</label><div className="customer-select"><span className="customer-icon"><UserRound size={16}/></span><select aria-label="Pilih pelanggan atau tiket service selesai" value={customerOption} onChange={(event) => { const value = event.target.value; if (value.startsWith('service:')) { const ticketId = value.slice(8); const ticket = availableServiceTickets.find((item) => item.id === ticketId); if (!ticket) return; setSelectedServiceTicketId(ticket.id); setCustomerOption(value); setCustomer(ticket.customer_name); setCustomerPhone(ticket.customer_phone || ''); setWalkInName(''); const serviceLine: CartLine = { id: `service:${ticket.id}`, name: `Service ${ticket.device}`, category: 'Service', sku: ticket.ticket_no, price: ticket.estimated_cost, stock: 999, icon: '🔧', color: 'blue', quantity: 1 }; setCart((items) => items.some((item) => item.id === serviceLine.id) ? items : [...items, serviceLine]) } else { setSelectedServiceTicketId(null); setCustomerOption(value); setWalkInName(''); if (value === 'general') { setCustomer('Pelanggan umum'); setCustomerPhone('') } else { const selected = customers.find((person) => `customer:${person.name}` === value); setCustomer(value.slice(9)); setCustomerPhone(selected?.phone || '') } } }}><option value="general">Pelanggan umum</option>{availableServiceTickets.length > 0 && <optgroup label="Tiket service selesai belum dicetak">{availableServiceTickets.map((ticket) => <option key={ticket.id} value={`service:${ticket.id}`}>{ticket.ticket_no} · {ticket.customer_name} · {ticket.device} · {rupiah(ticket.estimated_cost)}</option>)}</optgroup>}</select><ChevronDown size={16}/></div>{customerOption === 'general' && <div className="walk-in-fields"><label>Nama pembeli<input maxLength={120} value={walkInName} onChange={(event) => setWalkInName(event.target.value)} placeholder="Nama pelanggan (opsional)"/></label><label>Nomor HP<input type="tel" maxLength={30} value={customerPhone} onChange={(event) => setCustomerPhone(event.target.value)} placeholder="08xxxxxxxxxx"/></label></div>}<div className="cart-items">{cart.length ? cart.map((line) => <div className="cart-item" key={line.id}><div className={`mini-product ${line.color}`}>{line.icon}</div><div className="cart-item-info"><strong>{line.name}</strong><small>{rupiah(line.price)}</small><div className="quantity-control"><button onClick={() => adjust(line.id, -1)}><Minus size={12}/></button><span>{line.quantity}</span><button onClick={() => adjust(line.id, 1)}><Plus size={12}/></button></div></div><b className="line-total">{rupiah(line.price * line.quantity)}</b></div>) : <div className="empty-cart"><div><ShoppingCart size={22}/></div><strong>Invoice masih kosong</strong><span>Pilih produk atau tiket service selesai</span></div>}</div><label className="discount-entry"><Tag size={15}/> Diskon transaksi (Rp)<input type="number" min="0" max={subtotal} value={discount} onChange={(event) => setDiscount(Math.min(subtotal, Math.max(0, Number(event.target.value) || 0)))}/></label><div className="cart-summary"><div><span>Subtotal <small>({totalQty} item)</small></span><b>{rupiah(subtotal)}</b></div><div><span>Diskon</span><b>{rupiah(appliedDiscount)}</b></div><div className="total-row"><strong>Total pembayaran</strong><strong>{rupiah(payableTotal)}</strong></div></div><label className="field-label payment-label">METODE PEMBAYARAN</label><div className="payment-options">{['Tunai', 'QRIS', 'Transfer'].map((method) => <button key={method} className={payment === method ? 'chosen' : ''} onClick={() => setPayment(method)}>{method === 'Tunai' ? <Wallet size={16}/> : <CreditCard size={16}/>} {method}</button>)}</div><button className="checkout-button" disabled={!cart.length} onClick={completeSale}><span><MessageCircle size={17}/> Simpan & kirim invoice</span><span>{rupiah(payableTotal)} <ArrowRight size={16}/></span></button><div className="secure-note"><Check size={13}/> Invoice tersimpan di menu Invoice</div></aside>
           </div>
           <footer className="page-footer"><span>Â© 2025 RAP Komputer. Dibuat untuk operasional yang lebih mudah.</span><span><span className="connection-dot"/> {isSupabaseConfigured ? 'Supabase terhubung' : 'Mode demo'} <span className="footer-sep">·</span> v1.0.0</span></footer>
           </> : renderManagementPage()}
